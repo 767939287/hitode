@@ -1046,6 +1046,107 @@ fn custom_placement_supports_arbitrary_aspect_and_zoom_clamped_to_view() {
     assert_eq!(clamped, [250., 167., 500., 166.]);
 }
 
+// spec: HOST-VIEW-1
+#[test]
+fn fill_keeps_the_canvas_aspect_and_crops_the_overflow() {
+    // A 4:3 game on a 20:9 view fills the view and crops its top and bottom.
+    let p = run(
+        &frame(),
+        &Settings {
+            view: (2000, 900),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &caps(),
+        &PoolState::default(),
+    );
+    assert_eq!(p.layers.base.dst, rect(0, 0, 2000, 900));
+    // 320x144 of the 320x240 canvas is shown; the 6x prescale crops 288..1152.
+    assert_eq!(p.layers.base.crop, rect(0, 288, 1920, 864));
+    // Pointer mapping uses the scaled canvas rectangle, which extends past
+    // the view: its top is 300 px above the view, so view y=0 maps to y=48.
+    assert_eq!(
+        Placement::Fill.rectangle((2000., 900.), (320, 240)),
+        [0., -300., 2000., 1500.]
+    );
+    assert_eq!(
+        crate::plan::Placement::Fill.rectangle((1600., 900.), (320, 240)),
+        [0., -150., 1600., 1200.]
+    );
+
+    // An exact 5x Fill needs no output pass: the compositor crops and scales
+    // the canvas itself with nearest sampling.
+    let p = run(
+        &frame(),
+        &Settings {
+            view: (1600, 900),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &caps(),
+        &PoolState::default(),
+    );
+    assert!(p.stages.is_empty());
+    assert_eq!(p.layers.base.crop, rect(0, 30, 320, 180));
+    assert_eq!(p.layers.base.dst, rect(0, 0, 1600, 900));
+    assert!(p.layers.base.nearest);
+}
+
+// spec: HOST-VIEW-1
+#[test]
+fn fill_crops_the_sides_of_a_wide_canvas() {
+    let frame = FrameInfo {
+        canvas: (480, 270),
+        damage: Region::whole((480, 270)),
+        ..frame()
+    };
+    let p = run(
+        &frame,
+        &Settings {
+            view: (800, 600),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &caps(),
+        &PoolState::default(),
+    );
+    // A 16:9 canvas on a 4:3 view shows the centered 360x270 columns.
+    assert_eq!(p.layers.base.dst, rect(0, 0, 800, 600));
+    assert_eq!(p.layers.base.crop, rect(120, 0, 720, 540));
+}
+
+// spec: HOST-VIEW-1
+#[test]
+fn fill_prescales_both_axes_by_one_factor() {
+    // 640x360 on a 1920x1001 view is a 3x cover. The old per-axis integer
+    // prescale chose (3, 2) here and stretched the output to 1920x720.
+    let frame = FrameInfo {
+        canvas: (640, 360),
+        damage: Region::whole((640, 360)),
+        ..frame()
+    };
+    let p = run(
+        &frame,
+        &Settings {
+            view: (1920, 1001),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &CompositorCaps {
+            nearest: false,
+            ..caps()
+        },
+        &PoolState::default(),
+    );
+    assert_eq!(p.layers.base.dst, rect(0, 0, 1920, 1001));
+    // 334 source rows scaled by 3; the small remainder is rounding, not stretch.
+    assert_eq!(p.layers.base.crop, rect(0, 39, 1920, 1002));
+    let Some(Stage::Output { scale, .. }) = p.stages.first() else {
+        panic!("the Android-like capabilities need an output pass");
+    };
+    assert_eq!(*scale, Scale::Integer { x: 3, y: 3 });
+}
+
 // spec: HOST-VIEW-11, GFX-REC-5
 #[test]
 fn triple_buffered_pool_avoids_mid_burst_growth_and_age_none() {
