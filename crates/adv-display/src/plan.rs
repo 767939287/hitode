@@ -153,6 +153,19 @@ impl Placement {
     }
 }
 
+/// How large the output pass renders the presented frame before the
+/// compositor shows it. `Half` and `Full` render the frame in one pass at
+/// half or all of the destination's physical pixels, so the compositor's
+/// final scale is an integer (or absent) rather than a fractional resample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputResolution {
+    #[default]
+    Auto,
+    Half,
+    Full,
+}
+
 /// Window and preference state. Changes invalidate pools (whole damage).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -167,6 +180,9 @@ pub struct Settings {
     /// Live debugger damage visualization.
     #[serde(default)]
     pub damage_overlay: bool,
+    /// Render the output pass at Auto, half or all destination pixels.
+    #[serde(default)]
+    pub output_resolution: OutputResolution,
 }
 
 /// What the system compositor can do for us.
@@ -847,6 +863,18 @@ pub fn plan(
         .iter()
         .any(|v| u64::from(v.source.0) * u64::from(v.source.1) >= 1280 * 720);
     let upscale = canvas_upscale && !hd_video;
+    let output_resolution = if rotation == Rotation::None {
+        settings.output_resolution
+    } else {
+        OutputResolution::Auto
+    };
+    let resolution_target = match output_resolution {
+        OutputResolution::Auto => None,
+        OutputResolution::Full => Some(viewport_size),
+        OutputResolution::Half => {
+            Some(((viewport_size.0 / 2).max(1), (viewport_size.1 / 2).max(1)))
+        }
+    };
     let needs_output = |upscaled: bool| {
         !upscaled
             && ((!integer && prescale != (1, 1))
@@ -855,7 +883,9 @@ pub fn plan(
     };
     let output_needed = needs_output(upscale);
     // This decision deliberately excludes frame damage, videos and pool state.
-    let swap_role = if caps.presentable_compressed || (!canvas_upscale && !needs_output(false)) {
+    let swap_role = if caps.presentable_compressed
+        || (!canvas_upscale && !needs_output(false) && resolution_target.is_none())
+    {
         SwapRole::Presentable { canvas }
     } else {
         SwapRole::Private
@@ -1052,6 +1082,7 @@ pub fn plan(
     }
     if upscale
         || output_needed
+        || resolution_target.is_some()
         || (source == Source::Base && matches!(frame.base, BaseKind::Gpu { presentable: false }))
     {
         let rotation = if caps.rotates {
@@ -1062,7 +1093,9 @@ pub fn plan(
         // The layer magnifies the upscaler's doubled image when the viewport
         // holds it; otherwise this pass resamples it to the viewport.
         let doubled = (canvas.0 * 2, canvas.1 * 2);
-        let output = if upscale {
+        let output = if let Some(target) = resolution_target {
+            target
+        } else if upscale {
             if caps.scales && viewport_size.0 >= doubled.0 && viewport_size.1 >= doubled.1 {
                 doubled
             } else {
@@ -1080,7 +1113,22 @@ pub fn plan(
         // What this pass does. With compositor scaling it only prescales by
         // the integer part (1 when it exists for rotation alone) and the layer
         // does the rest; without it the pass covers the whole viewport.
-        let scale = if upscale {
+        let scale = if resolution_target.is_some() {
+            if output.0 >= canvas.0
+                && output.1 >= canvas.1
+                && output.0.is_multiple_of(canvas.0)
+                && output.1.is_multiple_of(canvas.1)
+            {
+                Scale::Integer {
+                    x: output.0 / canvas.0,
+                    y: output.1 / canvas.1,
+                }
+            } else {
+                Scale::SharpBilinear {
+                    prescale: ((output.0 / canvas.0).max(1), (output.1 / canvas.1).max(1)),
+                }
+            }
+        } else if upscale {
             if output == doubled {
                 Scale::Integer { x: 1, y: 1 }
             } else {
@@ -1099,10 +1147,11 @@ pub fn plan(
         } else {
             Scale::SharpBilinear { prescale }
         };
+        let linear = matches!(scale, Scale::SharpBilinear { .. });
         let reach = if upscale {
             crate::stages::upscale::reach(settings.upscaler) + u32::from(output != doubled)
         } else {
-            u32::from(!caps.scales && !integer)
+            u32::from(linear || (!caps.scales && !integer))
         };
         let tile = tiles(&work, canvas, output, rotation, reach, size);
         result.layers.base.damage = covering(target.size, &tile.rects);
@@ -1127,7 +1176,7 @@ pub fn plan(
         } else {
             Rotation::None
         };
-        result.layers.base.nearest = integer && !upscale;
+        result.layers.base.nearest = resolution_target.is_none() && integer && !upscale;
         result.targets.push(target);
     } else if source != Source::Base {
         result.layers.base.source = source;

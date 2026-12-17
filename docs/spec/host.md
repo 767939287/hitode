@@ -65,7 +65,7 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 **Rule**: The native frame size MUST use physical pixels: content points multiplied by `backingScaleFactor` on macOS. Native GPU presentation MUST default to preserving aspect ratio and black bars, using sharp-bilinear sampling unless the host selects an upscaler. Pointer positions MUST map back through the same letterbox.
 **Verification**: Test
 
-The planner MUST choose fit, integer, stretch, fill or custom placement. The compositor MUST own the black letterbox. Pointer mapping MUST use the exact rectangle returned by presentation feedback, except that fill maps through the scaled canvas rectangle whose overflow is cropped.
+The planner MUST choose fit, integer, stretch, fill or custom placement. The compositor MUST own the black letterbox. Pointer mapping MUST use the exact rectangle returned by presentation feedback, except that fill maps through the scaled canvas rectangle whose overflow is cropped. Output resolution MUST offer auto, half and full: half and full render the frame in one output pass at half or all destination pixels, so the compositor scales by an integer or not at all.
 Resizing a visible view MUST redraw retained content without waiting for a guest frame. Repeated redraws on a static frame MUST reuse the unresampled source without compounding resampling or repeating super-resolution. The display MUST use the next guest frame to replace the whole resampled output.
 
 ### HOST-VIEW-3 One composition path

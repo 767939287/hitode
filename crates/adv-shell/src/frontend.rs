@@ -313,6 +313,14 @@ impl Ui {
         self.wake.signal();
     }
     #[cfg(host_view)]
+    pub(crate) fn set_output_resolution(&mut self, value: crate::OutputResolution) {
+        if let Some(native) = &mut self.native {
+            native.set_output_resolution(value);
+        }
+        self.repaint = true;
+        self.wake.signal();
+    }
+    #[cfg(host_view)]
     pub(crate) fn set_upscaler(&mut self, value: crate::Upscaler) {
         if let Some(native) = &mut self.native {
             native.set_upscaler(value);

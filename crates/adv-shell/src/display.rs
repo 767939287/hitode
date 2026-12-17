@@ -165,6 +165,14 @@ impl Ui {
             m.poke();
         }
     }
+    pub fn set_output_resolution(&mut self, value: crate::OutputResolution) {
+        let mut m = self.shared.settings.lock().unwrap();
+        if m.settings.output_resolution != value {
+            m.settings.output_resolution = value;
+            m.dirty = true;
+            m.poke();
+        }
+    }
     pub fn update(&mut self, view: (u32, u32), scale: f64) {
         let mut m = self.shared.settings.lock().unwrap();
         if m.settings.view != view || m.settings.scale != scale {
@@ -365,6 +373,7 @@ pub(crate) fn channel_with_cache(
         upscaler: Upscaler::Off,
         background: [0.; 3],
         damage_overlay: false,
+        output_resolution: crate::OutputResolution::Auto,
     };
     #[cfg(target_os = "android")]
     let caps = compositor.caps();
@@ -837,6 +846,7 @@ mod tests {
                     upscaler: Upscaler::Off,
                     background: [0.; 3],
                     damage_overlay: false,
+                    output_resolution: crate::OutputResolution::Auto,
                 },
                 dirty: true,
                 trim: false,

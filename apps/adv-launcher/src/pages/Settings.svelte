@@ -90,6 +90,19 @@
             ]}
           />
         </div>
+        <div class="row">
+          <span class="t">{t("输出分辨率")}</span>
+          <SettingsSeg
+            label={t("输出分辨率")}
+            value={prefs.outputResolution}
+            onpick={(v) => set("outputResolution", v)}
+            options={[
+              { value: "auto", label: t("自动") },
+              { value: "half", label: "50%" },
+              { value: "full", label: "100%" },
+            ]}
+          />
+        </div>
       {/if}
       <div class="row">
         <span class="t">{t("超分辨率")}</span>

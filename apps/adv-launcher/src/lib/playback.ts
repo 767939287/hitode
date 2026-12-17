@@ -4,11 +4,18 @@ import { resolveGameAudio } from "./game-audio";
 import { prefs } from "./prefs.svelte";
 export function playback(gameId: string, exe?: string) {
   const setup = loadGameSetup(gameId, 932);
-  const values = { scale: prefs.scale, ff: prefs.fastForward, ...GAME_DEFAULTS, ...setup.overrides };
+  const values = {
+    scale: prefs.scale,
+    outputResolution: prefs.outputResolution,
+    ff: prefs.fastForward,
+    ...GAME_DEFAULTS,
+    ...setup.overrides,
+  };
   const audio = resolveGameAudio(setup, { volume: prefs.volume, muted: prefs.muted });
   const fontFamilies = fontReplacements(values, setup.fontMap);
   return {
     scale: values.scale, customAspect: values.customAspect, customZoom: values.customZoom,
+    outputResolution: values.outputResolution,
     volume: audio.volume, muted: audio.muted,
     toggle: values.ff === "toggle", pauseInBackground: prefs.pauseInBackground,
     discs: setup.discs, fontFiles: setup.fontFiles.map((file) => file.path), fontFamilies,

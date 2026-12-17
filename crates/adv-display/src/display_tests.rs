@@ -70,6 +70,7 @@ fn settings() -> Settings {
         upscaler: Upscaler::Off,
         background: [0.; 3],
         damage_overlay: false,
+        output_resolution: Default::default(),
     }
 }
 fn compositor(history: &Arc<Mutex<Vec<Presentation>>>) -> Box<dyn Compositor + Send> {

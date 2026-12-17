@@ -2,7 +2,7 @@
   import { t } from "../lib/i18n.svelte";
   import { onMount, untrack } from "svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
-  import { prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
+  import { prefs, savePrefs, type FastForward, type OutputResolution } from "../lib/prefs.svelte";
   import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
   import { playback } from "../lib/playback";
   import { clampVolume } from "../lib/game-audio";
@@ -96,6 +96,7 @@
 
   type Scale = "int" | "fit" | "stretch" | "fill" | "custom";
   let scale = $state<Scale>(untrack(() => playback(gameId).scale));
+  let outputResolution = $state<OutputResolution>(untrack(() => playback(gameId).outputResolution));
   let customAspect = $state<number>(untrack(() => playback(gameId).customAspect));
   let customZoom = $state<number>(untrack(() => playback(gameId).customZoom));
   let naturalAspect = $state<number | null>(null);
@@ -133,6 +134,7 @@
     const value = {
       ...playback(gameId),
       scale,
+      outputResolution,
       customAspect,
       customZoom,
       volume,
@@ -202,6 +204,7 @@
   );
   function updateOverrides(patch: {
     scale?: Scale;
+    outputResolution?: OutputResolution;
     customAspect?: number;
     customZoom?: number;
     ff?: FastForward;
@@ -310,6 +313,10 @@
   function pickFf(value: FastForward) {
     ff = value;
     updateOverrides({ ff: value });
+  }
+  function pickOutputResolution(value: OutputResolution) {
+    outputResolution = value;
+    updateOverrides({ outputResolution: value });
   }
 
   let vw = $state(typeof window !== "undefined" ? window.innerWidth : 844);
@@ -878,6 +885,14 @@
                   {#each fastForwards as o (o.value)}
                     <button class:on={ff === o.value} aria-pressed={ff === o.value} onclick={() => pickFf(o.value)}>{o.label}</button>
                   {/each}
+                </div>
+              </div>
+              <div class="prow">
+                <span>{t("输出分辨率")}</span>
+                <div class="seg" role="group" aria-label={t("输出分辨率")}>
+                  <button class:on={outputResolution === "auto"} aria-pressed={outputResolution === "auto"} onclick={() => pickOutputResolution("auto")}>{t("自动")}</button>
+                  <button class:on={outputResolution === "half"} aria-pressed={outputResolution === "half"} onclick={() => pickOutputResolution("half")}>50%</button>
+                  <button class:on={outputResolution === "full"} aria-pressed={outputResolution === "full"} onclick={() => pickOutputResolution("full")}>100%</button>
                 </div>
               </div>
               <div class="prow">

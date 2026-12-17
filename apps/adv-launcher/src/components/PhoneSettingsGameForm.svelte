@@ -148,6 +148,20 @@
                 ]}
           />
         </div>
+        <div class="row" class:ov={form.overridden("outputResolution")}>
+          {@render head("outputResolution", t("输出分辨率"))}
+          <SettingsSeg
+            variant="phone-sheet"
+            label={t("输出分辨率")}
+            value={form.value("outputResolution")}
+            onpick={(v) => form.pick("outputResolution", v)}
+            options={[
+              { value: "auto", label: t("自动") },
+              { value: "half", label: "50%" },
+              { value: "full", label: "100%" },
+            ]}
+          />
+        </div>
         {#if device.touch && form.value("scale") === "custom"}
           <div class="custom-frame">
             <div class="cf-row">

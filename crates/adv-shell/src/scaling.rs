@@ -4,6 +4,15 @@ pub const CUSTOM_ASPECT_MAX: u16 = 3000;
 pub const CUSTOM_ZOOM_MIN: u16 = 500;
 pub const CUSTOM_ZOOM_MAX: u16 = 1000;
 
+/// How large the presentation target renders before the compositor shows it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputResolution {
+    #[default]
+    Auto,
+    Half,
+    Full,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scaling {
     #[default]

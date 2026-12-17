@@ -38,6 +38,7 @@ fn settings() -> Settings {
         upscaler: Upscaler::Off,
         background: [0.0; 3],
         damage_overlay: false,
+        output_resolution: Default::default(),
     }
 }
 fn caps() -> CompositorCaps {
@@ -1145,6 +1146,67 @@ fn fill_prescales_both_axes_by_one_factor() {
         panic!("the Android-like capabilities need an output pass");
     };
     assert_eq!(*scale, Scale::Integer { x: 3, y: 3 });
+}
+
+// spec: HOST-VIEW-1
+#[test]
+fn output_resolution_half_and_full_render_at_the_destination_frame() {
+    // Fit 320x240 into 1000x750 at 3.125x.
+    let full = Settings {
+        view: (1000, 750),
+        output_resolution: OutputResolution::Full,
+        ..settings()
+    };
+    let p = run(&frame(), &full, &caps(), &PoolState::default());
+    assert_eq!(p.layers.base.dst, rect(0, 0, 1000, 750));
+    assert_eq!(p.layers.base.crop, rect(0, 0, 1000, 750));
+    assert!(!p.layers.base.nearest);
+    let Some(Stage::Output { scale, .. }) = p.stages.first() else {
+        panic!("Full needs an output pass");
+    };
+    assert_eq!(*scale, Scale::SharpBilinear { prescale: (3, 3) });
+
+    // Half renders the frame at 500x375 for an exact 2x compositor scale.
+    let half = Settings {
+        view: (1000, 750),
+        output_resolution: OutputResolution::Half,
+        ..settings()
+    };
+    let p = run(&frame(), &half, &caps(), &PoolState::default());
+    assert_eq!(p.layers.base.dst, rect(0, 0, 1000, 750));
+    assert_eq!(p.layers.base.crop, rect(0, 0, 500, 375));
+    let Some(Stage::Output { scale, .. }) = p.stages.first() else {
+        panic!("Half needs an output pass");
+    };
+    assert_eq!(*scale, Scale::SharpBilinear { prescale: (1, 1) });
+    assert_eq!(p.targets[0].size, (500, 375));
+}
+
+// spec: HOST-VIEW-1
+#[test]
+fn output_resolution_full_crops_fill_before_the_compositor() {
+    let full = Settings {
+        view: (2000, 900),
+        placement: Placement::Fill,
+        output_resolution: OutputResolution::Full,
+        ..settings()
+    };
+    let p = run(&frame(), &full, &caps(), &PoolState::default());
+    // The output target is the cover-scaled canvas (2000x1500); the visible
+    // crop is already exactly the destination's 2000x900, so no fractional
+    // compositor resample remains.
+    assert_eq!(p.layers.base.dst, rect(0, 0, 2000, 900));
+    assert_eq!(p.layers.base.crop, rect(0, 300, 2000, 900));
+
+    let half = Settings {
+        view: (2000, 900),
+        placement: Placement::Fill,
+        output_resolution: OutputResolution::Half,
+        ..settings()
+    };
+    let p = run(&frame(), &half, &caps(), &PoolState::default());
+    assert_eq!(p.layers.base.dst, rect(0, 0, 2000, 900));
+    assert_eq!(p.layers.base.crop, rect(0, 150, 1000, 450));
 }
 
 // spec: HOST-VIEW-11, GFX-REC-5

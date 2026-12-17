@@ -537,6 +537,7 @@ mod tests {
             upscaler: Upscaler::Off,
             background: [0.; 3],
             damage_overlay: true,
+            output_resolution: Default::default(),
         };
         let frame = FrameInfo {
             serial: 1,

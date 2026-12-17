@@ -98,6 +98,7 @@ export class GameForm {
   /** Global values the per-game settings fall back to. */
   readonly global = $derived<GameValues>({
     scale: prefs.scale,
+    outputResolution: prefs.outputResolution,
     filter: prefs.filter,
     ff: prefs.fastForward,
     ...GAME_DEFAULTS,

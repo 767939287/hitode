@@ -6,6 +6,8 @@ export type Accent = "blue" | "green" | "graphite";
 export type Language = "auto" | "zh" | "ja" | "en";
 /** How the game frame fills the window; per-game settings may also stretch. */
 export type Scale = "fit" | "int" | "fill";
+/** Output pass resolution relative to the displayed frame. */
+export type OutputResolution = "auto" | "half" | "full";
 export type Filter = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
 /** Whether the fast-forward key works while held or toggles. */
 export type FastForward = "hold" | "toggle";
@@ -21,6 +23,7 @@ export interface Prefs {
   blurAdult: boolean;
   language: Language;
   scale: Scale;
+  outputResolution: OutputResolution;
   filter: Filter;
   fastForward: FastForward;
   pauseInBackground: boolean;
@@ -66,6 +69,7 @@ const defaults: Prefs = {
   blurAdult: true,
   language: "auto",
   scale: "fit",
+  outputResolution: "auto",
   filter: "off",
   fastForward: "hold",
   pauseInBackground: true,

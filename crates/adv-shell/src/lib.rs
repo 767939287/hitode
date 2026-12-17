@@ -44,7 +44,11 @@ pub use display::Upscaler;
 #[cfg(not(any(host_view, feature = "gpu")))]
 mod scaling;
 #[cfg(any(host_view, feature = "gpu"))]
+pub use adv_display::plan::OutputResolution;
+#[cfg(any(host_view, feature = "gpu"))]
 pub use adv_display::plan::Placement as Scaling;
+#[cfg(not(any(host_view, feature = "gpu")))]
+pub use scaling::OutputResolution;
 #[cfg(not(any(host_view, feature = "gpu")))]
 pub use scaling::Scaling;
 pub mod overlay;

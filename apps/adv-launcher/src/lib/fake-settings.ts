@@ -1,6 +1,6 @@
 import { call } from "./bridge";
 import { fontFileList, type FontFile } from "./font-setup";
-import type { FastForward, Filter } from "./prefs.svelte";
+import type { FastForward, Filter, OutputResolution } from "./prefs.svelte";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
@@ -54,6 +54,7 @@ export type FontChoice = string;
 
 export interface GameValues {
   scale: GameScale;
+  outputResolution: OutputResolution;
   customAspect: number;
   customZoom: number;
   filter: Filter;

@@ -253,6 +253,9 @@ pub struct Playback {
     custom_aspect: Option<u16>,
     #[serde(default)]
     custom_zoom: Option<u16>,
+    /// Auto, half or full destination-pixel rendering for the output pass.
+    #[serde(default)]
+    output_resolution: Option<String>,
     volume: u8,
     muted: bool,
     toggle: bool,
@@ -416,6 +419,12 @@ impl Playback {
             _ => return Err("unknown scaling mode".into()),
         };
         session.set_scaling(scale);
+        let output_resolution = match self.output_resolution.as_deref() {
+            Some("half") => adv_shell::OutputResolution::Half,
+            Some("full") => adv_shell::OutputResolution::Full,
+            _ => adv_shell::OutputResolution::Auto,
+        };
+        session.set_output_resolution(output_resolution);
         session.set_volume(if self.muted { 0 } else { self.volume });
         session.set_fast_forward_toggle(self.toggle);
         Ok(())

@@ -2353,6 +2353,7 @@ mod tests {
             upscaler,
             background: [0.; 3],
             damage_overlay: false,
+            output_resolution: Default::default(),
         };
         let mut display = Display::new(
             device.clone(),

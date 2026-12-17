@@ -99,6 +99,7 @@ struct AndroidDisplayInit {
     ready: std::sync::mpsc::Receiver<(crate::display::Ui, Option<usize>)>,
     upscaler: Option<crate::Upscaler>,
     scaling: Option<crate::Scaling>,
+    output_resolution: Option<crate::OutputResolution>,
     trim: bool,
 }
 
@@ -287,6 +288,7 @@ impl Session {
                         ready: display_rx,
                         upscaler: None,
                         scaling: None,
+                        output_resolution: None,
                         trim: false,
                     }),
                     Some((latest_window, view_size, display_tx, display_wake)),
@@ -599,6 +601,15 @@ impl Session {
             ui.set_scaling(value);
         }
     }
+    pub fn set_output_resolution(&self, value: crate::OutputResolution) {
+        #[cfg(target_os = "android")]
+        if let Some(init) = self.driver.display_init.borrow_mut().as_mut() {
+            init.output_resolution = Some(value);
+        }
+        if let Some(ui) = self.driver.ui.borrow_mut().as_mut() {
+            ui.set_output_resolution(value);
+        }
+    }
     pub fn set_fast_forward_toggle(&self, toggle: bool) {
         self.driver.view.set_fast_forward_toggle(toggle);
     }
@@ -833,6 +844,9 @@ impl Driver {
         }
         if let Some(scaling) = state.scaling {
             display_ui.set_scaling(scaling);
+        }
+        if let Some(output_resolution) = state.output_resolution {
+            display_ui.set_output_resolution(output_resolution);
         }
         if state.trim {
             display_ui.trim();
