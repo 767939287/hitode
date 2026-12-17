@@ -15,10 +15,12 @@
   const Row = untrack(() => (phone ? PhoneImportOption : ImportOption));
 
   let query = $state(untrack(() => pick.title));
+  let vendor = $state("");
   let results = $state<Novel[]>([]);
   let more = $state(false);
   let page = 0;
   let activeQuery = "";
+  let activeVendor = "";
   let searched = $state(false);
   let busy = $state(false);
   let error = $state("");
@@ -42,7 +44,8 @@
 
   async function search(next = false): Promise<void> {
     const text = next ? activeQuery : query.trim();
-    if (!text || !inTauri) return;
+    const maker = next ? activeVendor : vendor.trim();
+    if ((!text && !maker) || !inTauri) return;
     const id = ++request;
     const number = next ? page + 1 : 1;
     busy = true;
@@ -50,12 +53,13 @@
     collapsed = false;
     if (!next) expanded = false;
     try {
-      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, page: number }, null);
+      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, vendor: maker || null, page: number }, null);
       if (id !== request || !found) return;
       results = next ? [...results, ...found.results] : found.results;
       more = found.more;
       page = number;
       activeQuery = text;
+      activeVendor = maker;
       searched = true;
     } catch (e) {
       if (id === request) error = String(e);
@@ -83,7 +87,8 @@
   <legend class="lbl">VNDB</legend>
   <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
     <input type="search" lang="ja" aria-label={t("名称或 VNDB 链接")} placeholder={t("名称或 VNDB 链接")} bind:value={query} maxlength="200" />
-    <button class="quiet" disabled={!query.trim() || !inTauri}>{t("搜索")}</button>
+    <input type="search" aria-label={t("厂商（可选）")} placeholder={t("厂商（可选）")} bind:value={vendor} maxlength="200" />
+    <button class="quiet" disabled={(!query.trim() && !vendor.trim()) || !inTauri}>{t("搜索")}</button>
   </form>
   <div class="stack" aria-busy={busy}>
     {#if !collapsed || pick.vndb === null}

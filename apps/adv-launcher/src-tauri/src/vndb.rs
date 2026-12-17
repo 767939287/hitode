@@ -114,14 +114,69 @@ pub(crate) fn system_certificates() -> Result<Vec<reqwest::Certificate>, String>
     }
     Err("No system certificates are available".into())
 }
-fn lookup(query: &str, page: u32) -> Result<Results, String> {
-    let query = query.trim();
-    if query.is_empty() || query.chars().count() > 200 || page == 0 {
-        return Err("Enter a name, VNDB ID or visual novel link (up to 200 characters)".into());
+/// Split `[publisher] title` and `【publisher】title` shorthand when no
+/// separate publisher was entered.
+fn bracketed_vendor(query: &str) -> Option<(&str, &str)> {
+    for (open, close) in [("[", "]"), ("【", "】"), ("［", "］")] {
+        let Some(rest) = query.strip_prefix(open) else {
+            continue;
+        };
+        let Some(at) = rest.find(close) else {
+            continue;
+        };
+        let vendor = rest[..at].trim();
+        let title = rest[at + close.len()..].trim();
+        if !vendor.is_empty() && !title.is_empty() {
+            return Some((vendor, title));
+        }
+    }
+    None
+}
+
+fn lookup(query: &str, vendor: Option<&str>, page: u32) -> Result<Results, String> {
+    let mut query = query.trim();
+    let mut vendor = vendor.map(str::trim).filter(|value| !value.is_empty());
+    if let Some((maker, title)) = bracketed_vendor(query) {
+        vendor = vendor.or(Some(maker));
+        query = title;
+    }
+    if (query.is_empty() && vendor.is_none())
+        || query.chars().count() > 200
+        || vendor.is_some_and(|value| value.chars().count() > 200)
+        || page == 0
+    {
+        return Err(
+            "Enter a name, VNDB ID, visual novel link or publisher (up to 200 characters)".into(),
+        );
     }
     let id = identifier(query)?;
-    let body = json!({"filters": if let Some(id) = &id { json!(["id", "=", id]) } else { json!(["search", "=", query]) },
-        "fields": FIELDS, "sort": if id.is_some() { "id" } else { "searchrank" }, "results": 10, "page": page });
+    let filters = if let Some(id) = &id {
+        json!(["id", "=", id])
+    } else {
+        let mut filters = Vec::new();
+        if !query.is_empty() {
+            filters.push(json!(["search", "=", query]));
+        }
+        if let Some(vendor) = vendor {
+            // VNDB's top-level `search` only matches titles, aliases and
+            // release titles. A publisher needs the nested producer filter.
+            filters.push(json!(["developer", "=", ["search", "=", vendor]]));
+        }
+        if filters.len() == 1 {
+            filters.pop().unwrap()
+        } else {
+            json!(["and", filters])
+        }
+    };
+    let sort = if id.is_some() {
+        "id"
+    } else if query.is_empty() {
+        "title"
+    } else {
+        "searchrank"
+    };
+    let body =
+        json!({"filters": filters, "fields": FIELDS, "sort": sort, "results": 10, "page": page });
     {
         let mut next = NEXT_REQUEST.lock().unwrap();
         if let Some(delay) = next.and_then(|at| at.checked_duration_since(Instant::now())) {
@@ -187,8 +242,12 @@ fn cache_cover(novel: &mut Novel, data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 #[tauri::command]
-pub async fn vndb_search(query: String, page: u32) -> Result<Results, String> {
-    tauri::async_runtime::spawn_blocking(move || lookup(&query, page))
+pub async fn vndb_search(
+    query: String,
+    vendor: Option<String>,
+    page: u32,
+) -> Result<Results, String> {
+    tauri::async_runtime::spawn_blocking(move || lookup(&query, vendor.as_deref(), page))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -208,7 +267,7 @@ pub async fn vndb_apply(
     }
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut novel = lookup(&vn, 1)?
+        let mut novel = lookup(&vn, None, 1)?
             .results
             .into_iter()
             .next()
@@ -244,7 +303,7 @@ mod tests {
     #[ignore = "requests public VNDB metadata and a thumbnail"]
     fn public_api_metadata_and_cover_round_trip() {
         let dir = std::env::temp_dir().join(format!("adv-vndb-cover-{}", std::process::id()));
-        let mut results = lookup("https://vndb.org/v17", 1).unwrap();
+        let mut results = lookup("https://vndb.org/v17", None, 1).unwrap();
         assert!(!results.more);
         let novel = &mut results.results[0];
         assert_eq!(novel.id, "v17");
@@ -252,7 +311,7 @@ mod tests {
         let name = novel.cover.as_ref().unwrap();
         assert!(crate::covers::valid_name(name));
         assert!(crate::covers::directory(&dir).join(name).is_file());
-        let by_name = lookup(&novel.title, 1).unwrap();
+        let by_name = lookup(&novel.title, None, 1).unwrap();
         assert!(by_name.results.iter().any(|vn| vn.id == "v17"));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -276,5 +335,24 @@ mod tests {
             assert!(identifier(q).is_err());
         }
         assert_eq!(identifier("a title").unwrap(), None);
+    }
+
+    #[test]
+    fn bracketed_publisher_splits_from_the_title() {
+        assert_eq!(
+            bracketed_vendor("[Key] Summer Pockets"),
+            Some(("Key", "Summer Pockets"))
+        );
+        assert_eq!(
+            bracketed_vendor("【Key】Summer Pockets"),
+            Some(("Key", "Summer Pockets"))
+        );
+        assert_eq!(
+            bracketed_vendor("［Key］ Summer Pockets"),
+            Some(("Key", "Summer Pockets"))
+        );
+        assert_eq!(bracketed_vendor("Summer Pockets"), None);
+        assert_eq!(bracketed_vendor("[Key]"), None);
+        assert_eq!(bracketed_vendor("[] Summer Pockets"), None);
     }
 }

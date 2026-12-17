@@ -16,6 +16,7 @@
   onMount(() => searchInput?.focus({ preventScroll: true }));
 
   let query = $state(untrack(() => game.title));
+  let vendor = $state("");
   let title = $state(untrack(() => game.title));
   let selected = $state<Novel | null>(untrack(() => game.vndb ?? null));
   let results = $state<Novel[]>([]);
@@ -23,6 +24,7 @@
   let page = $state(0);
   let searched = $state(false);
   let activeQuery = "";
+  let activeVendor = "";
   let busy = $state(false);
   let saving = $state(false);
   let error = $state("");
@@ -46,10 +48,11 @@
   $effect(() => nav.onBack(() => { dismiss(); return true; }));
 
   async function search(next = false) {
-    if (!query.trim() || busy) return;
+    if ((!query.trim() && !vendor.trim()) || busy) return;
     busy = true;
     error = "";
     const text = next ? activeQuery : query.trim();
+    const maker = next ? activeVendor : vendor.trim();
     const number = next ? page + 1 : 1;
     collapsed = false;
     if (!next) {
@@ -60,12 +63,13 @@
       expanded = false;
     }
     try {
-      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, page: number }, null);
+      const found = await call<{ results: Novel[]; more: boolean } | null>("vndb_search", { query: text, vendor: maker || null, page: number }, null);
       if (!found) throw Error(t("请在桌面启动器中使用 VNDB"));
       results = next ? [...results, ...found.results] : found.results;
       more = found.more;
       page = number;
       activeQuery = text;
+      activeVendor = maker;
       searched = true;
       if (!next) selected = found.results.length === 1 ? found.results[0]! : null;
     } catch (e) {
@@ -147,7 +151,16 @@
             disabled={busy}
           />
         </label>
-        <button class="primary search-btn" disabled={busy || !query.trim() || !inTauri}>{t("搜索")}</button>
+        <label class="field search-field">
+          <span class="sr">{t("厂商（可选）")}</span>
+          <input
+            placeholder={t("厂商（可选）")}
+            bind:value={vendor}
+            maxlength="200"
+            disabled={busy}
+          />
+        </label>
+        <button class="primary search-btn" disabled={busy || (!query.trim() && !vendor.trim()) || !inTauri}>{t("搜索")}</button>
       </form>
 
       {#if game.vndb}
