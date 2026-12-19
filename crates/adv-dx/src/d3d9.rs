@@ -72,6 +72,8 @@ const IID_DEVICE: Iid = [
 ];
 
 type WindowSizeQuery = fn(&Ext, &Objects, u32, Option<u32>) -> Option<(u32, u32)>;
+type PresentFn =
+    fn(&mut Env<'_>, u32, u32, Option<adv_device::surface::Region>, &mut Gpu) -> Result<u64, Error>;
 
 /// Thin assembly operations; no higher-layer payload is owned by this frontend.
 #[derive(Clone, Copy)]
@@ -85,11 +87,9 @@ pub struct SurfaceProvider {
     pub remove: fn(&mut Ext, &mut dyn adv_cpu::backend::Guest, u32) -> Result<(), String>,
     pub replace: fn(&mut Ext, u32, Target) -> Result<(), String>,
     /// Rotates the surface's front; the region is what changed since its previous present.
-    pub present:
-        fn(&mut Ext, u32, Option<adv_device::surface::Region>, &mut Gpu) -> Result<u64, Error>,
+    pub present: PresentFn,
     /// Snapshot a preserved COPY front without rotating its writable target.
-    pub present_copy:
-        fn(&mut Ext, u32, Option<adv_device::surface::Region>, &mut Gpu) -> Result<u64, Error>,
+    pub present_copy: PresentFn,
     /// Complete a guest Present without publishing or executing a GPU command.
     pub repeat: fn(&mut Ext, u32) -> Result<u64, Error>,
     /// Shared serial includes other devices, GDI, DirectDraw and video fronts.
@@ -97,7 +97,6 @@ pub struct SurfaceProvider {
     /// Client size, or the size restored by a windowed reset of the named device.
     pub window: WindowSizeQuery,
     pub visible: fn(&Ext, &Objects, u32, u32) -> Option<bool>,
-    pub window_presented: fn(&Ext, u32),
     /// Host input policy: bypass refresh pacing while physical Ctrl is held.
     pub fast_forward: fn(&Ext) -> bool,
     pub display: fn(&Ext) -> (u32, u32, u32),
@@ -432,6 +431,7 @@ enum Operation {
     },
     Present {
         owner: Id,
+        hwnd: u32,
         token: u64,
         surface: u32,
         deadline: Option<u64>,
@@ -1740,22 +1740,24 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             .map(|()| Completion::Command),
         Operation::Present {
             owner,
+            hwnd,
             surface,
             deadline,
             copy,
             ..
         } => {
+            gpu.set_base_video(crate::dshow::presented_video(env, owner.key()));
             let result = if let Some((device, copy)) = copy {
-                presentation::execute(env, &mut gpu, *device, *surface, *copy)
+                presentation::execute(env, &mut gpu, *device, *hwnd, *surface, *copy)
             } else {
                 let (rotate, damage) = match com(env).get_identity(&env.sys.objects, *owner) {
                     Some(Payload::Device(d)) => (d.frame.rotate, recording::changed(&d.frame)),
                     _ => (false, None),
                 };
                 if rotate {
-                    (provider.present)(env.ext, *surface, damage, &mut gpu)
+                    (provider.present)(env, *hwnd, *surface, damage, &mut gpu)
                 } else {
-                    (provider.present_copy)(env.ext, *surface, damage, &mut gpu)
+                    (provider.present_copy)(env, *hwnd, *surface, damage, &mut gpu)
                 }
             };
             result.map(|serial| Completion::Presented(serial, *deadline))
@@ -2168,10 +2170,11 @@ fn present(
                 && env.sys.has_frame_pacer()
                 && !env.sys.frame_pacer_input_held()
                 && !(provider.fast_forward)(env.ext);
+            let (_, _, refresh) = capabilities::effective_display(env, parameters);
             if cap_immediate {
                 match pacing::immediate_slot(
                     env.sys.clock.now_us(),
-                    (provider.display)(env.ext).2,
+                    refresh,
                     (provider.vsync)(env.ext),
                     previous,
                 ) {
@@ -2182,10 +2185,11 @@ fn present(
                 (None, None)
             }
         } else {
+            let (_, _, refresh) = capabilities::effective_display(env, parameters);
             match pacing::deadline(
                 env.sys.clock.now_us(),
                 parameters.PresentationInterval,
-                (provider.display)(env.ext).2,
+                refresh,
                 occluded,
                 (provider.vsync)(env.ext),
                 previous,
@@ -2204,7 +2208,19 @@ fn present(
     if device(env, this.addr()).unwrap().gpu_lost {
         return Outcome::Return(DEVICE_LOST);
     }
-    recording::present_operation(env, id, surface, deadline, copy.map(|copy| (id, copy)))
+    let target_hwnd = if override_window.0 != 0 {
+        override_window.0
+    } else {
+        parameters.hDeviceWindow
+    };
+    recording::present_operation(
+        env,
+        id,
+        target_hwnd,
+        surface,
+        deadline,
+        copy.map(|copy| (id, copy)),
+    )
 }
 
 struct Misc {
@@ -2264,7 +2280,8 @@ pub(super) fn raster_status(
         );
         return Outcome::Return(UNAVAILABLE);
     }
-    pacing::raster_status(env, output)
+    let owner = com(env).identity::<Payload>(&env.sys.objects, this.addr());
+    pacing::raster_status(env, owner, output)
 }
 #[win32(d3d9, name = "IDirect3DDevice9::ValidateDevice", level = implement)]
 fn validate_device(env: &mut Env<'_>, this: GuestPtr<()>, passes: GuestPtr<u32>) -> u32 {

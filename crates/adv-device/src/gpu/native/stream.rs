@@ -132,6 +132,10 @@ pub(crate) enum Command {
         mip: u32,
         rect: Rect,
     },
+    CopyFront {
+        swap: Arc<super::backing::Swap>,
+        destination: adv_gpu::Image,
+    },
     Copy {
         source: Image,
         rect: Rect,
@@ -154,6 +158,7 @@ pub(crate) enum Command {
     /// End of a guest frame: submit and hand `image` to presentation.
     PresentSwap {
         image: Image,
+        base_video: Option<(u32, u32)>,
         damage: crate::frame::Region,
         serial: u64,
         video: Arc<[crate::frame::VideoPlane]>,

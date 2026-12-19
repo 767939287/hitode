@@ -265,6 +265,10 @@ pub(super) enum WorkerItem {
         filter: Filter,
         clip: Option<Rect>,
     },
+    CopyFront {
+        swap: Arc<backing::Swap>,
+        destination: adv_gpu::Image,
+    },
     Copy {
         facade: u64,
         source: Image,
@@ -289,6 +293,7 @@ pub(super) enum WorkerItem {
     DiscardDepth(Depth),
     PresentSwap {
         image: Image,
+        base_video: Option<(u32, u32)>,
         damage: Region,
         serial: u64,
         video: Arc<[crate::frame::VideoPlane]>,
@@ -1091,6 +1096,9 @@ impl WorkerState {
                 )
                 .map_err(|error| (facade, error))?;
             }
+            WorkerItem::CopyFront { swap, destination } => {
+                self.stream.push(Command::CopyFront { swap, destination });
+            }
             WorkerItem::Copy {
                 facade,
                 source,
@@ -1163,6 +1171,7 @@ impl WorkerState {
             }
             WorkerItem::PresentSwap {
                 image,
+                base_video,
                 damage,
                 serial,
                 video,
@@ -1172,6 +1181,7 @@ impl WorkerState {
                 // so the unbounded stream cannot accumulate frames ahead of display.
                 self.stream.push(Command::PresentSwap {
                     image,
+                    base_video,
                     damage,
                     serial,
                     video,
@@ -2502,6 +2512,34 @@ impl Gpu {
         self.enqueue_blit(source, rectangle, destination, region, filter)
     }
 
+    /// The swap's last publication is distinct from the writable image.
+    /// Resolve it in queue order, before the next Present can recycle it.
+    pub(crate) fn snapshot_front(&mut self, image: &mut Image) -> Result<(), Error> {
+        let Storage::Swap(swap) = &image.storage else {
+            return Ok(());
+        };
+        self.check()?;
+        self.execution.worker.admit_cmd(0, self.wake.get())?;
+        use adv_gpu::resource::Usage;
+        let destination = self
+            .device
+            .create_image(&backing::image_desc(
+                swap.size,
+                backing::swap_format(),
+                Usage::COPY_DST | Usage::COPY_SRC | Usage::SAMPLED,
+            ))
+            .map_err(gpu_error)?;
+        self.execution.worker.push(
+            WorkerItem::CopyFront {
+                swap: swap.clone(),
+                destination: destination.clone(),
+            },
+            0,
+        );
+        *image = Image::from_native(destination);
+        Ok(())
+    }
+
     /// Copy an output image to a different extent with point sampling.
     pub fn point_copy(&mut self, source: &Image, destination: &Image) -> Result<(), Error> {
         let (input, output) = (whole(source), whole(destination));
@@ -2598,6 +2636,10 @@ impl Gpu {
         );
         Ok(())
     }
+    /// Source size of video already drawn into the next swap image.
+    pub fn set_base_video(&mut self, size: Option<(u32, u32)>) {
+        self.base_video = size;
+    }
     pub fn present(
         &mut self,
         image: &Image,
@@ -2642,6 +2684,7 @@ impl Gpu {
     ) {
         self.execution.worker.push_present(WorkerItem::PresentSwap {
             image: image.clone(),
+            base_video: self.base_video.take(),
             damage,
             serial,
             video,

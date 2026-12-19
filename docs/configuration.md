@@ -24,6 +24,7 @@ This user-selected image treatment is an approved exception to the default-on fe
 Each game inherits the global choice unless it has an override, including an explicit Off choice.
 Global preferences use `adv-launcher.prefs`; overrides use `adv-launcher.upscaling` in webview local storage.
 The game overlay changes the override immediately. Filtering applies only when the physical viewport enlarges the game canvas.
+Video at 720p or above bypasses super-resolution. This includes canvas-sized video a guest DirectShow renderer presents through Direct3D 9 during `Receive`. Redraws on that device keep the same treatment until the stream ends.
 The models are Anime4K Upscale Denoise L, CuNNy2 4x12 NVL, neutral ArtCNN C4F16 and k7_modernAnime FHD x2.
 Each runs once at 2x; linear resampling fits the result to the viewport.
 With upscaling off, native GPU presentation uses sharp-bilinear sampling: integer enlargement retains hard pixels, while fractional enlargement blends pixel boundaries.
@@ -139,9 +140,10 @@ payload bytes. Each front reports presents, published damage area in pixels,
 and successful map or lock operations. `constant_time_maps` counts the
 fixed-work paths that neither wait on GPU work nor copy or walk the resource.
 
-`adv-device/test-support` is a fixture feature enabled by the graphics crates'
-dev-dependencies. It provides frame capture, submission pauses and simulated
-device loss; builds without it omit the executor hooks.
+`adv-device/test-support` is a fixture feature enabled by dev-dependencies. For
+graphics it provides frame capture, submission pauses and simulated device loss;
+for audio it provides `adv_device::sim`, a simulated output driven by a manual
+host clock. Builds without it omit these hooks.
 
 ## adv-run options
 
