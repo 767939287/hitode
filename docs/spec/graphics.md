@@ -193,10 +193,16 @@ Damage is unknown when a Flip frame does not begin by overwriting its whole targ
 **Verification**: Test
 **Basis**: Microsoft `D3DSWAPEFFECT` enumeration guarantees that FLIP rotates the front/back queue while preserving presented back-buffer contents.
 
-### GFX-D3D9-3 D3D9Ex factory probe
+### GFX-D3D9-3 D3D9Ex factory and device
 
-**Rule**: The D3D9 image MUST export `Direct3DCreate9Ex`. Without Ex support, it MUST clear a writable output pointer and return `D3DERR_NOTAVAILABLE`. A null or unwritable output pointer MUST return `D3DERR_INVALIDCALL`.
+**Rule**: `Direct3DCreate9Ex` MUST accept the SDK versions in GFX-D3D9-1 and return a factory supporting both base and Ex interfaces on one identity. A null or unwritable output pointer MUST return `D3DERR_INVALIDCALL`. `CreateDeviceEx` MUST expose both device interfaces on one identity.
 **Verification**: Test
+
+- Ex mode queries report the adapter's active progressive X8R8G8B8 mode and identity rotation. The factory and device also accept rotation-only queries. `CreateDeviceEx` and `ResetEx` require a matching fullscreen mode or a null mode when windowed.
+- DISCARD and FLIP accept up to 30 back buffers on Ex devices. COPY accepts one.
+- Ex devices retain resources and render state across reset. Reset rebinds the implicit targets and sizes the viewport and scissor to the back buffer, preserving the depth range.
+- Failed `ResetEx` makes `CheckDeviceState` report device loss until a successful reset. `TestCooperativeLevel` still succeeds. Hidden or minimized destinations report `S_PRESENT_OCCLUDED` independently of refresh pacing. When another device owns fullscreen, the occluded device MUST NOT publish a frame.
+- Ex render targets, depth surfaces and plain surfaces with zero extra usage follow the base creation rules. A single-level DEFAULT depth texture MUST supply a depth surface whose binding keeps the texture alive.
 
 ## Direct3D 8
 
@@ -445,12 +451,21 @@ Present in a 60 Hz display slot return immediately and caps subsequent Presents
 in the same slot at that slot's vsync boundary, throttling uncapped render loops
 without double-pacing self-timed 60 Hz games or headless runs.
 
+`WaitForVBlank` waits for the next refresh. Ex `DONOTWAIT` returns
+`D3DERR_WASSTILLDRAWING` when a previous boundary or the frame budget
+prevents admission. A busy submission MUST preserve pending commands without
+advancing the refresh boundary or replaying completed work. The latency setting accepts 1–30 within the shared
+queue limit, with zero restoring the default of three.
+
 ### GFX-SWAP-1 Implicit swap chain
 
 **Rule**: `GetSwapChain(0)` MUST return one stable, AddRef'd `IDirect3DSwapChain9` identity retained internally until device destruction. Its presentation, backbuffer, display mode and front-buffer capture methods MUST use the device's existing behavior, including pacing and damage. Higher indices MUST return `D3DERR_INVALIDCALL`, and additional swap chains MUST return `D3DERR_NOTAVAILABLE`.
 **Verification**: Test
 
-`QueryInterface` supports `IUnknown` and `IDirect3DSwapChain9`. Public references
+`QueryInterface` supports `IUnknown` and `IDirect3DSwapChain9`. On Ex devices
+the same object supports `IDirect3DSwapChain9Ex` and counts successful
+presentations through both interfaces. Fullscreen `DONOTFLIP` waits without
+publishing or incrementing the count. Public references
 retain the device; `GetDevice` adds a device reference. `GetPresentParameters`
 returns the normalized device parameters, including after Reset. `CreateDevice`
 and `Reset` accept and preserve the advisory `D3DPRESENTFLAG_VIDEO` bit.
@@ -650,7 +665,7 @@ apply the border color per tap, and cube gathers address across face boundaries.
 
 ### GFX-SHADER-4 State blocks and Reset
 
-**Rule**: State blocks MUST preserve recorded stage membership without changing live state during recording. Reset MUST clear bindings, constants, and recording while preserving independently referenced shader objects.
+**Rule**: State blocks MUST preserve recorded stage membership without changing live state during recording. On non-Ex devices, Reset MUST clear bindings, constants, and recording while preserving independently referenced shader objects.
 **Verification**: Test
 
 Capture and Apply track versions per state category and inspect values only in
@@ -719,7 +734,7 @@ The domain shader consumes those points in the same expansion chunk.
 
 **Rule**: XYZRHW and POSITIONT draws MUST bypass the bound vertex shader while preserving its binding identity and continuing pixel shading. POSITIONT declarations MUST use offset-ordered stream 0 inputs. The generated vertex stage MUST map XYZRHW from raw streams and interpolate only the varyings the pixel stage reads.
 
-Pretransformed draws MUST retain index order.
+Pretransformed draws MUST retain index order. COLOR0 MUST preserve the declared FLOAT4 or D3DCOLOR format.
 **Verification**: Test
 
 ### GFX-INPUT-4 Fixed texture coordinates
@@ -746,7 +761,7 @@ Pretransformed draws MUST retain index order.
 |---|---|
 | Set/Get and state blocks | MUST preserve stream frequency values. |
 | Unsupported divisors | MUST return D3DERR_NOTAVAILABLE. |
-| Reset | MUST restore every stream frequency to one. |
+| Reset | MUST restore every stream frequency to one on non-Ex devices. |
 
 ### GFX-INPUT-8 FVF state and implicit declarations
 

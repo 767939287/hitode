@@ -24,7 +24,7 @@ pub(super) fn register(registry: &mut Registry) {
         registry.register(api);
     }
 }
-fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
+pub(super) fn factory(env: &Env<'_>, this: u32, adapter: u32) -> bool {
     adapter == 0
         && matches!(
             com(env).get::<Payload>(&env.sys.objects, this),
@@ -45,7 +45,7 @@ fn supports(env: &Env<'_>, format: u32, usage: format::Usage) -> bool {
         .as_ref()
         .is_some_and(|gpu| format::storage(gpu, format, usage).is_some())
 }
-fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
+pub(super) fn adapter_modes(env: &Env<'_>) -> Vec<D3DDISPLAYMODE> {
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
     crate::ddraw::front::modes::sizes((width, height))
         .into_iter()
@@ -78,7 +78,15 @@ pub(super) fn effective_display(
         (width, height, refresh)
     }
 }
-fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
+pub(super) fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
+    if let Some(d) = env
+        .ext
+        .get::<State>()
+        .fullscreen
+        .and_then(|owner| device(env, owner))
+    {
+        return device_mode(env, d.parameters);
+    }
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
     D3DDISPLAYMODE {
         Width: width,
@@ -87,7 +95,16 @@ fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
         Format: 22,
     }
 }
-fn put<T: bytemuck::Pod>(env: &mut Env<'_>, output: GuestPtr<T>, value: T) -> u32 {
+fn device_mode(env: &Env<'_>, p: D3DPRESENT_PARAMETERS) -> D3DDISPLAYMODE {
+    let (width, height, refresh) = effective_display(env, p);
+    D3DDISPLAYMODE {
+        Width: width,
+        Height: height,
+        RefreshRate: refresh,
+        Format: 22,
+    }
+}
+pub(super) fn put<T: bytemuck::Pod>(env: &mut Env<'_>, output: GuestPtr<T>, value: T) -> u32 {
     if output.write(env.cpu, value).is_ok() {
         0
     } else {
@@ -186,17 +203,12 @@ pub(super) fn device_display(
     if swap != 0 {
         return INVALID;
     }
-    let (width, height, refresh) = effective_display(env, d.parameters);
-    put(
-        env,
-        output,
-        D3DDISPLAYMODE {
-            Width: width,
-            Height: height,
-            RefreshRate: refresh,
-            Format: 22,
-        },
-    )
+    let mode = if d.extended {
+        mode_value(env)
+    } else {
+        device_mode(env, d.parameters)
+    };
+    put(env, output, mode)
 }
 #[win32(d3d9,name="IDirect3D9::CheckDeviceType",level=implement)]
 fn check_type(
@@ -232,7 +244,7 @@ fn check_format(
         return INVALID;
     }
     // Color surface/texture: sampled, dynamic or manual render-target mips.
-    // Autogen, sRGB, depth textures, cubes and volumes remain unadvertised.
+    // Autogen, sRGB, cubes and volumes remain unadvertised.
     // QUERY_FILTER asks for filtering beyond point sampling, which every
     // sampled 2D format here has. QUERY_POSTPIXELSHADER_BLENDING asks whether
     // post-pixel-shader blending works on render-target color formats.
@@ -247,7 +259,7 @@ fn check_format(
     let supported = vertex_texture_query
         || match (resource, usage) {
             (1, 0) => supports(env, check, format::Usage::Plain),
-            (1, 2) => depth::format(check).is_some(),
+            (1 | 3, 2) => !filter && depth::format(check).is_some(),
             (3, 0 | 0x200) => supports(env, check, format::Usage::Sampled),
             (1 | 3, 1) => target,
             _ => false,
@@ -639,6 +651,7 @@ mod tests {
             (1, 3, 21),
             (1, 1, 22),
             (2, 1, 75),
+            (2, 3, 75),
             (2, 1, 77),
             (2, 1, 80),
             (0x20000, 3, 21),
@@ -663,7 +676,7 @@ mod tests {
             );
         }
         for (usage, kind, format) in [
-            (2, 3, 75),
+            (0x20002, 3, 75),
             (1, 3, 26),
             (1, 1, 26),
             (2, 1, 70),
