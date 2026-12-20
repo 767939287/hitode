@@ -225,12 +225,8 @@ impl GameView {
     /// whole canvas past the presented frame and crops it, so this rectangle
     /// extends beyond the view; `frame_rectangle` stays the visible frame.
     fn input_rectangle(&self) -> [f64; 4] {
-        if matches!(self.scaling.get(), crate::Scaling::Fill) {
-            let (width, height) = self.client.get();
-            return self
-                .scaling
-                .get()
-                .rectangle((f64::from(width), f64::from(height)), self.canvas.get());
+        if let Some(p) = self.placement.get() {
+            return p.input_rectangle;
         }
         self.frame_rectangle()
     }

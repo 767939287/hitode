@@ -316,7 +316,6 @@ pub(crate) fn prepare(
     frame: (&PresentRecord, bool, Option<&upscale::Upscaling>),
     layers: &mut Layers,
     images: &mut Vec<AcquiredImage>,
-    screen: &[(u64, AcquiredImage)],
     #[cfg(target_os = "macos")] hud: Option<&DamageHud>,
 ) -> adv_gpu::Result<()> {
     let (device, queue, cache) = context;
@@ -371,14 +370,14 @@ pub(crate) fn prepare(
         })?);
     }
     let pool = gpu.pool.as_mut().unwrap();
-    let index = (0..)
-        .find(|index| {
-            !screen
-                .iter()
-                .any(|(_, a)| a.image.pool().id() == pool.id() && a.image.index() == *index)
-        })
-        .unwrap();
-    let mut image = pool.acquire_index(queue, index, true)?.unwrap();
+    // A surface loss can leave a diagnostic image leased by a pending frame.
+    let mut index = 0;
+    let mut image = loop {
+        if let Some(image) = pool.acquire_index(queue, index, true)? {
+            break image;
+        }
+        index += 1;
+    };
     #[cfg(target_os = "macos")]
     let mut sample = hud
         .map(|hud| hud.sample(device, upscaling.is_some()))

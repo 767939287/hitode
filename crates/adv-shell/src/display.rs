@@ -19,6 +19,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
     pub rectangle: [f32; 4],
+    pub input_rectangle: [f64; 4],
     pub nearest: bool,
 }
 /// Where the view shows a guest window, in view pixels, and its size in
@@ -193,15 +194,17 @@ impl Ui {
         &mut self,
         window: Option<std::ptr::NonNull<ndk_sys::ANativeWindow>>,
     ) -> Result<(), String> {
-        let compositor = window
-            .map(|w| {
-                unsafe {
-                    adv_display::compositor::android::SurfaceCompositor::new(w, self.caps.clone())
-                }
-                .map(|c| Box::new(c) as Box<dyn Compositor>)
-                .map_err(|e| format!("display surface: {e}"))
-            })
-            .transpose()?;
+        let compositor = match window {
+            Some(w) => match unsafe {
+                adv_display::compositor::android::SurfaceCompositor::new(w, self.caps.clone())
+            } {
+                Ok(c) => Some(Box::new(c) as Box<dyn Compositor>),
+                // The next SurfaceHolder callback can provide a new window.
+                Err(adv_display::compositor::Error::SurfaceLost) => None,
+                Err(e) => return Err(format!("display surface: {e}")),
+            },
+            None => None,
+        };
         let mut m = self.shared.settings.lock().unwrap();
         m.window = Some(compositor);
         m.poke();
@@ -606,6 +609,22 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
     )
 }
 impl Presenter {
+    fn display_result(&mut self, result: Result<(), display::Error>) -> Result<(), display::Error> {
+        // AND-APP-10: a window can disappear after creation but before a frame
+        // attaches. Keep the session and its pools for the next surface.
+        #[cfg(target_os = "android")]
+        if matches!(
+            result,
+            Err(display::Error::Compositor(
+                adv_display::compositor::Error::SurfaceLost
+            ))
+        ) {
+            self.display.suspend();
+            return Ok(());
+        }
+        result
+    }
+
     fn update(&mut self, queue: &mut Queue) -> Result<(), String> {
         let (settings, window, trim) = {
             let mut m = self.shared.settings.lock().unwrap();
@@ -614,16 +633,17 @@ impl Presenter {
         };
         if let Some(window) = window {
             match window {
-                Some(c) => self
-                    .display
-                    .rebuild(c, queue)
-                    .map_err(|e| format!("display rebuild: {e}"))?,
+                Some(c) => {
+                    let result = self.display.rebuild(c, queue);
+                    self.display_result(result)
+                        .map_err(|e| format!("display rebuild: {e}"))?;
+                }
                 None => self.display.suspend(),
             }
         }
         if let Some(settings) = settings {
-            self.display
-                .settings(queue, settings)
+            let result = self.display.settings(queue, settings);
+            self.display_result(result)
                 .map_err(|e| format!("display settings: {e}"))?;
         }
         if trim {
@@ -662,6 +682,7 @@ impl Presenter {
                         p.placement.w as f32,
                         p.placement.h as f32,
                     ],
+                    input_rectangle: p.input_rectangle,
                     nearest: p.nearest,
                 },
                 windows: p
@@ -781,9 +802,13 @@ impl frame::Presenter for Presenter {
             .map(|slot| Box::new(move |token| slot.ingested(token)) as Box<dyn FnOnce(_) + Send>);
         self.display
             .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
-        if let Err(e) = self.display.present(queue, frame) {
-            self.shared
-                .send(Err(format!("display present: {}", e.error)));
+        let result = self
+            .display
+            .present(queue, frame)
+            .map(|_| ())
+            .map_err(|e| e.error);
+        if let Err(e) = self.display_result(result) {
+            self.shared.send(Err(format!("display present: {e}")));
         }
         self.feedback();
     }
@@ -804,8 +829,8 @@ impl frame::Presenter for Presenter {
         .and_then(|()| {
             self.display
                 .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
-            self.display
-                .service(queue)
+            let result = self.display.service(queue);
+            self.display_result(result)
                 .map_err(|e| format!("display service: {e}"))
         });
         if let Err(e) = result {
@@ -921,6 +946,7 @@ mod tests {
                 canvas: (320, 240),
                 placement: Placement {
                     rectangle: [10., 20., 640., 480.],
+                    input_rectangle: [10., 20., 640., 480.],
                     nearest: true,
                 },
                 windows: Arc::from([]),
@@ -1210,6 +1236,7 @@ mod tests {
             canvas: (320, 240),
             placement: Placement {
                 rectangle: [0., 0., 320., 240.],
+                input_rectangle: [0., 0., 320., 240.],
                 nearest: false,
             },
             windows: Arc::from([]),

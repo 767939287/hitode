@@ -149,8 +149,7 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        val frame = holder.surfaceFrame
-        activity.nativeSurfaceDestroyed(holder.surface, frame.width(), frame.height())
+        activity.nativeSurfaceDestroyed()
     }
 
     private fun routePointer(x: Float, y: Float, isPen: Boolean = false): Int {

@@ -1174,6 +1174,109 @@ fn fill_prescales_both_axes_by_one_factor() {
     assert_eq!(*scale, Scale::Integer { x: 3, y: 3 });
 }
 
+// spec: HOST-VIEW-1, AND-APP-11
+#[test]
+fn fill_input_uses_the_latched_crop_with_or_without_an_output_pass() {
+    let frame = FrameInfo {
+        canvas: (640, 360),
+        damage: Region::whole((640, 360)),
+        ..frame()
+    };
+    let settings = Settings {
+        view: (1920, 1001),
+        placement: Placement::Fill,
+        ..settings()
+    };
+    let mut input: Option<[f64; 4]> = None;
+    for nearest in [true, false] {
+        let plan = run(
+            &frame,
+            &settings,
+            &CompositorCaps { nearest, ..caps() },
+            &PoolState::default(),
+        );
+        assert_eq!(plan.stages.is_empty(), nearest);
+        let [left, top, width, height] = plan.input_rectangle(frame.canvas);
+        assert_eq!(left, 0.);
+        assert!((width - 1920.).abs() < 1e-9);
+        // The first rows map through 13..347, not the ideal centered cover.
+        assert_eq!(((2.5 - top) * 360. / height).floor(), 13.);
+        if let Some(previous) = input {
+            for (expected, actual) in previous.into_iter().zip([left, top, width, height]) {
+                assert!((expected - actual).abs() < 1e-9);
+            }
+        }
+        input = Some([left, top, width, height]);
+    }
+}
+
+// spec: HOST-VIEW-3
+#[test]
+fn fill_composes_a_visible_video_border_without_its_picture() {
+    let mut frame = frame();
+    frame.damage = none();
+    frame.video.push(VideoGeometry {
+        id: 7,
+        rect: rect(0, 0, 320, 40),
+        background: Some((rect(0, 0, 320, 60), [0, 0, 0, 255])),
+        source: (320, 40),
+        source_uv: None,
+        changed: true,
+    });
+    let plan = run(
+        &frame,
+        &Settings {
+            view: (2000, 900),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &caps(),
+        &PoolState::default(),
+    );
+    assert!(plan.layers.solids.is_empty());
+    assert!(plan.layers.video.is_empty());
+    assert!(matches!(plan.stages.first(), Some(Stage::Video { .. })));
+    assert_eq!(plan.damage, cells(&[rect(0, 0, 320, 60)]));
+}
+
+// spec: HOST-VIEW-3
+#[test]
+fn fill_checks_video_uv_after_cropping_for_integer_only_compositors() {
+    let mut frame = frame();
+    frame.video.push(VideoGeometry {
+        id: 7,
+        rect: rect(0, 47, 320, 144),
+        background: None,
+        source: (640, 360),
+        source_uv: Some([0., 0., 1., 1.]),
+        changed: true,
+    });
+    let settings = Settings {
+        view: (2000, 900),
+        placement: Placement::Fill,
+        ..settings()
+    };
+    for fractional_crops in [false, true] {
+        let plan = run(
+            &frame,
+            &settings,
+            &CompositorCaps {
+                fractional_crops,
+                ..caps()
+            },
+            &PoolState::default(),
+        );
+        if fractional_crops {
+            let [_, y, _, h] = plan.layers.video[0].1.source_uv.unwrap();
+            assert!((y * 360. - 2.5).abs() < 0.001);
+            assert!((h * 360. - 357.5).abs() < 0.001);
+        } else {
+            assert!(plan.layers.video.is_empty());
+            assert!(matches!(plan.stages.first(), Some(Stage::Video { .. })));
+        }
+    }
+}
+
 // spec: HOST-VIEW-11, GFX-REC-5
 #[test]
 fn triple_buffered_pool_avoids_mid_burst_growth_and_age_none() {

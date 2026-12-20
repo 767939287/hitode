@@ -360,6 +360,36 @@ pub struct Plan {
     pub swap_role: SwapRole,
 }
 
+impl Plan {
+    /// Destination of the full guest canvas, including pixels outside a Fill crop.
+    pub(crate) fn input_rectangle(&self, canvas: (u32, u32)) -> [f64; 4] {
+        let Layer {
+            source,
+            crop,
+            dst,
+            rotation,
+            ..
+        } = self.layers.base;
+        let target = match source {
+            Source::Pool(pool) => self.targets.iter().find(|target| target.pool == pool),
+            _ => None,
+        };
+        let size = target.map_or(canvas, |target| target.size);
+        let [x, y, w, h] = [dst.x, dst.y, dst.w, dst.h].map(f64::from);
+        if rotation != Rotation::None || crop == whole(size) || crop.w == 0 || crop.h == 0 {
+            return [x, y, w, h];
+        }
+        let sx = w / f64::from(crop.w);
+        let sy = h / f64::from(crop.h);
+        [
+            x - f64::from(crop.x) * sx,
+            y - f64::from(crop.y) * sy,
+            f64::from(size.0) * sx,
+            f64::from(size.1) * sy,
+        ]
+    }
+}
+
 /// Number of past presents retained for buffer-age reconstruction.
 pub const HISTORY: usize = 32;
 const CANVAS: PoolId = PoolId(0);
@@ -626,6 +656,34 @@ fn map_content(r: Rect, content: Rect, destination: Rect) -> Rect {
         h: bottom.saturating_sub(top),
     }
 }
+fn cropped_video_uv(video: &VideoGeometry, clipped: Rect) -> Option<[f32; 4]> {
+    let [u, v, w, h] = video.source_uv?;
+    let (width, height) = (video.rect.w as f32, video.rect.h as f32);
+    let x = (clipped.x - video.rect.x) as f32 / width;
+    let y = (clipped.y - video.rect.y) as f32 / height;
+    Some([
+        u + x * w,
+        v + y * h,
+        clipped.w as f32 / width * w,
+        clipped.h as f32 / height * h,
+    ])
+}
+
+fn whole_texel_crop(source: (u32, u32), uv: Option<[f32; 4]>) -> bool {
+    uv.is_none_or(|[x, y, w, h]| {
+        [(x, w, source.0), (y, h, source.1)]
+            .into_iter()
+            .all(|(start, extent, size)| {
+                let (start, extent) = (start * size as f32, extent * size as f32);
+                start == start.round()
+                    && extent == extent.round()
+                    && start >= 0.
+                    && extent > 0.
+                    && start + extent <= size as f32
+            })
+    })
+}
+
 fn map(r: Rect, from: (u32, u32), to: (u32, u32)) -> Rect {
     let floor = |x, a, b| (u64::from(x) * u64::from(b) / u64::from(a)) as u32;
     let ceil = |x, a, b| (u64::from(x) * u64::from(b)).div_ceil(u64::from(a)) as u32;
@@ -845,14 +903,21 @@ pub fn plan(
         && caps.yuv_layers
         && (caps.fractional_crops
             || frame.video.iter().all(|v| {
-                v.source_uv.is_none_or(|uv| {
-                    uv.iter().enumerate().all(|(i, n)| {
-                        let value = *n * if i % 2 == 0 { v.source.0 } else { v.source.1 } as f32;
-                        value == value.round()
-                    })
-                })
+                let uv = if fill {
+                    intersection(v.rect, content).and_then(|r| cropped_video_uv(v, r))
+                } else {
+                    v.source_uv
+                };
+                whole_texel_crop(v.source, uv)
             }))
         && (caps.solid_color_layers || frame.video.iter().all(|v| v.background.is_none()))
+        // Both platform compositors order a video border by its picture layer.
+        // A visible border without its picture must be drawn into the canvas.
+        && (!fill
+            || frame.video.iter().all(|v| {
+                intersection(v.rect, content).is_some()
+                    || v.background.is_none_or(|(r, _)| intersection(r, content).is_none())
+            }))
         && frame.video.iter().all(|v| {
             frame
                 .cursor_regions
@@ -868,6 +933,9 @@ pub fn plan(
     if compose_video {
         for video in frame.video.iter().filter(|v| v.changed) {
             damage.add(video.rect.into());
+            if fill && let Some((background, _)) = video.background {
+                damage.add(background.into());
+            }
         }
     }
     let size = tile_size(caps);
@@ -915,40 +983,18 @@ pub fn plan(
                     continue;
                 };
                 let video_dst = map_content(clipped, content, destination);
-                let (crop, source_uv) = if let Some([u, v, w, h]) = video.source_uv {
-                    let rx =
-                        clipped.x.saturating_sub(video.rect.x) as f32 / video.rect.w.max(1) as f32;
-                    let ry =
-                        clipped.y.saturating_sub(video.rect.y) as f32 / video.rect.h.max(1) as f32;
-                    let rw = clipped.w as f32 / video.rect.w.max(1) as f32;
-                    let rh = clipped.h as f32 / video.rect.h.max(1) as f32;
-                    (
-                        whole(video.source),
-                        Some([u + rx * w, v + ry * h, rw * w, rh * h]),
-                    )
+                let source_uv = cropped_video_uv(video, clipped);
+                let crop = if source_uv.is_some() {
+                    whole(video.source)
                 } else {
-                    let sx = f64::from(video.source.0) / f64::from(video.rect.w.max(1));
-                    let sy = f64::from(video.source.1) / f64::from(video.rect.h.max(1));
-                    let x =
-                        ((f64::from(clipped.x.saturating_sub(video.rect.x)) * sx).floor()) as u32;
-                    let y =
-                        ((f64::from(clipped.y.saturating_sub(video.rect.y)) * sy).floor()) as u32;
-                    let right = ((f64::from(clipped.x.saturating_sub(video.rect.x) + clipped.w)
-                        * sx)
-                        .ceil() as u32)
-                        .min(video.source.0);
-                    let bottom = ((f64::from(clipped.y.saturating_sub(video.rect.y) + clipped.h)
-                        * sy)
-                        .ceil() as u32)
-                        .min(video.source.1);
-                    (
+                    map(
                         Rect {
-                            x,
-                            y,
-                            w: right.saturating_sub(x),
-                            h: bottom.saturating_sub(y),
+                            x: clipped.x - video.rect.x,
+                            y: clipped.y - video.rect.y,
+                            ..clipped
                         },
-                        None,
+                        (video.rect.w, video.rect.h),
+                        video.source,
                     )
                 };
                 result.layers.video.push((
