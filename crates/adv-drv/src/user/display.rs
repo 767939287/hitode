@@ -1,5 +1,5 @@
 //! The display the driver reports: one adapter and monitor, at a fixed
-//! 2560x1440 desktop, with the bounded mode list the old stack's DirectDraw
+//! 2400x1600 desktop, with the bounded mode list the old stack's DirectDraw
 //! offers. Fronts change what is presented; the desktop never changes.
 use adv_abi::{Conv, Env, Outcome, Registry};
 use adv_cpu::backend::{GuestExt, Prot};
@@ -10,10 +10,10 @@ use super::MODULE;
 /// The desktop's size. A high-density host screen shows a 1920x1080 client at one
 /// device pixel per game pixel, so the desktop leaves room for it and its frame:
 /// win32u clamps windows to the screen as the old stack never did.
-pub const DESKTOP: (u32, u32) = (2560, 1440);
+pub const DESKTOP: (u32, u32) = (2400, 1600);
 /// The old stack's taskbar, which its work area leaves out at the bottom.
 const TASKBAR: u32 = 40;
-const SIZES: [(u32, u32); 7] = [
+const SIZES: [(u32, u32); 8] = [
     (640, 480),
     (800, 600),
     (1024, 768),
@@ -21,6 +21,7 @@ const SIZES: [(u32, u32); 7] = [
     (1600, 900),
     (1920, 1080),
     (2560, 1440),
+    DESKTOP,
 ];
 const DEPTHS: [u32; 2] = [32, 16];
 
@@ -148,10 +149,12 @@ fn update_display_devices(env: &mut Env<'_>) -> Outcome {
 mod tests {
     // spec: WINE-GFX-9
     #[test]
-    fn the_work_area_leaves_out_the_taskbar() {
+    fn the_tablet_desktop_is_three_by_two_and_leaves_out_the_taskbar() {
+        let (width, height) = super::DESKTOP;
+        assert_eq!(width * 2, height * 3);
         assert_eq!(
-            super::monitor(1920, 1080),
-            [0, 0, 1920, 1080, 0, 0, 1920, 1040]
+            super::monitor(width, height),
+            [0, 0, 2400, 1600, 0, 0, 2400, 1560]
         );
     }
 
