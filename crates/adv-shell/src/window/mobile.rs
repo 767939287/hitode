@@ -216,6 +216,22 @@ impl GameView {
         if let Some(p) = self.placement.get() {
             return p.rectangle.map(f64::from);
         }
+        if self.scaling.get() == crate::Scaling::Fill {
+            let (width, height) = self.client.get();
+            return [0., 0., f64::from(width), f64::from(height)];
+        }
+        self.unlatched_input_rectangle()
+    }
+    /// Where the guest content maps for pointer positions. Fill scales the
+    /// whole canvas past the presented frame and crops it, so this rectangle
+    /// extends beyond the view; `frame_rectangle` stays the visible frame.
+    fn input_rectangle(&self) -> [f64; 4] {
+        if let Some(p) = self.placement.get() {
+            return p.input_rectangle;
+        }
+        self.unlatched_input_rectangle()
+    }
+    fn unlatched_input_rectangle(&self) -> [f64; 4] {
         let (width, height) = self.client.get();
         self.scaling
             .get()
@@ -634,7 +650,7 @@ impl GameView {
     }
     fn gesture(&self, gesture: Gesture) {
         let canvas = self.canvas.get();
-        let rectangle = self.frame_rectangle();
+        let rectangle = self.input_rectangle();
         match gesture {
             Gesture::Keyboard => return self.notify(ViewEvent::Keyboard),
             Gesture::Haptic => return self.notify(ViewEvent::Haptic),
@@ -679,7 +695,7 @@ impl GameView {
     fn mouse(&self, message: u32, wparam: u32, lparam: u32) {
         let (x, y) = ((lparam & 0xffff) as f32, (lparam >> 16) as f32);
         let (x, y) =
-            crate::mobile::touch::client_point_in(self.frame_rectangle(), self.canvas.get(), x, y);
+            crate::mobile::touch::client_point_in(self.input_rectangle(), self.canvas.get(), x, y);
         let event = Event::mouse(
             &mut self.pointer.borrow_mut(),
             message,
@@ -703,7 +719,7 @@ impl GameView {
             || pen.is_some())
         .then(|| {
             let (x, y) = self.cursor.get();
-            crate::mobile::touch::client_point_in(self.frame_rectangle(), self.canvas.get(), x, y)
+            crate::mobile::touch::client_point_in(self.input_rectangle(), self.canvas.get(), x, y)
         });
         #[cfg(target_os = "ios")]
         if let Some(host) = self.host.borrow().as_ref() {

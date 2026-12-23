@@ -19,6 +19,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
     pub rectangle: [f32; 4],
+    pub input_rectangle: [f64; 4],
     pub nearest: bool,
 }
 /// Where the view shows a guest window, in view pixels, and its size in
@@ -143,6 +144,7 @@ impl Ui {
             crate::Scaling::Fit => adv_report::Scaling::Fit,
             crate::Scaling::Integer => adv_report::Scaling::Integer,
             crate::Scaling::Stretch => adv_report::Scaling::Stretch,
+            crate::Scaling::Fill => adv_report::Scaling::Fill,
             crate::Scaling::Custom { .. } => adv_report::Scaling::Custom,
         };
         (upscaler, scaling)
@@ -192,15 +194,17 @@ impl Ui {
         &mut self,
         window: Option<std::ptr::NonNull<ndk_sys::ANativeWindow>>,
     ) -> Result<(), String> {
-        let compositor = window
-            .map(|w| {
-                unsafe {
-                    adv_display::compositor::android::SurfaceCompositor::new(w, self.caps.clone())
-                }
-                .map(|c| Box::new(c) as Box<dyn Compositor>)
-                .map_err(|e| format!("display surface: {e}"))
-            })
-            .transpose()?;
+        let compositor = match window {
+            Some(w) => match unsafe {
+                adv_display::compositor::android::SurfaceCompositor::new(w, self.caps.clone())
+            } {
+                Ok(c) => Some(Box::new(c) as Box<dyn Compositor>),
+                // The next SurfaceHolder callback can provide a new window.
+                Err(adv_display::compositor::Error::SurfaceLost) => None,
+                Err(e) => return Err(format!("display surface: {e}")),
+            },
+            None => None,
+        };
         let mut m = self.shared.settings.lock().unwrap();
         m.window = Some(compositor);
         m.poke();
@@ -609,6 +613,22 @@ fn map(frame: frame::Frame) -> (display::Frame, Option<frame::Slot>) {
     )
 }
 impl Presenter {
+    fn display_result(&mut self, result: Result<(), display::Error>) -> Result<(), display::Error> {
+        // AND-APP-10: a window can disappear after creation but before a frame
+        // attaches. Keep the session and its pools for the next surface.
+        #[cfg(target_os = "android")]
+        if matches!(
+            result,
+            Err(display::Error::Compositor(
+                adv_display::compositor::Error::SurfaceLost
+            ))
+        ) {
+            self.display.suspend();
+            return Ok(());
+        }
+        result
+    }
+
     fn update(&mut self, queue: &mut Queue) -> Result<(), String> {
         let (settings, window, trim) = {
             let mut m = self.shared.settings.lock().unwrap();
@@ -617,16 +637,17 @@ impl Presenter {
         };
         if let Some(window) = window {
             match window {
-                Some(c) => self
-                    .display
-                    .rebuild(c, queue)
-                    .map_err(|e| format!("display rebuild: {e}"))?,
+                Some(c) => {
+                    let result = self.display.rebuild(c, queue);
+                    self.display_result(result)
+                        .map_err(|e| format!("display rebuild: {e}"))?;
+                }
                 None => self.display.suspend(),
             }
         }
         if let Some(settings) = settings {
-            self.display
-                .settings(queue, settings)
+            let result = self.display.settings(queue, settings);
+            self.display_result(result)
                 .map_err(|e| format!("display settings: {e}"))?;
         }
         if trim {
@@ -665,6 +686,7 @@ impl Presenter {
                         p.placement.w as f32,
                         p.placement.h as f32,
                     ],
+                    input_rectangle: p.input_rectangle,
                     nearest: p.nearest,
                 },
                 windows: p
@@ -784,9 +806,13 @@ impl frame::Presenter for Presenter {
             .map(|slot| Box::new(move |token| slot.ingested(token)) as Box<dyn FnOnce(_) + Send>);
         self.display
             .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
-        if let Err(e) = self.display.present(queue, frame) {
-            self.shared
-                .send(Err(format!("display present: {}", e.error)));
+        let result = self
+            .display
+            .present(queue, frame)
+            .map(|_| ())
+            .map_err(|e| e.error);
+        if let Err(e) = self.display_result(result) {
+            self.shared.send(Err(format!("display present: {e}")));
         }
         self.feedback();
     }
@@ -807,8 +833,8 @@ impl frame::Presenter for Presenter {
         .and_then(|()| {
             self.display
                 .refreshed(self.shared.refreshes.load(Ordering::Relaxed));
-            self.display
-                .service(queue)
+            let result = self.display.service(queue);
+            self.display_result(result)
                 .map_err(|e| format!("display service: {e}"))
         });
         if let Err(e) = result {
@@ -924,6 +950,7 @@ mod tests {
                 canvas: (320, 240),
                 placement: Placement {
                     rectangle: [10., 20., 640., 480.],
+                    input_rectangle: [10., 20., 640., 480.],
                     nearest: true,
                 },
                 windows: Arc::from([]),
@@ -1213,6 +1240,7 @@ mod tests {
             canvas: (320, 240),
             placement: Placement {
                 rectangle: [0., 0., 320., 240.],
+                input_rectangle: [0., 0., 320., 240.],
                 nearest: false,
             },
             windows: Arc::from([]),
@@ -1313,42 +1341,32 @@ mod tests {
 
     // spec: HOST-VIEW-9
     #[test]
-    fn display_pipeline_cache_persists_and_reloads_across_sessions() {
+    fn display_pipeline_cache_respects_device_support_across_sessions() {
         let dir =
             std::env::temp_dir().join(format!("adv-shell-display-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (device, queue) = open(false, Some(dir.clone())).unwrap();
-        let wake = WakeEvent::new().unwrap();
-        let (startup, _ui) = channel_with_cache(
-            device.clone(),
-            queue,
-            Box::new(adv_display::compositor::HeadlessCompositor::new(
-                platform_caps(Some(&device)),
-            )),
-            (640, 480),
-            wake.clone(),
-            Some(&dir),
-        )
-        .unwrap();
-        drop(startup);
         let cache_file = display_pipeline_cache_path(&dir);
-        assert!(
-            cache_file.exists(),
-            "display pipeline cache should persist on presenter drop"
-        );
-        let (device2, queue2) = open(false, Some(dir.clone())).unwrap();
-        let (startup2, _ui2) = channel_with_cache(
-            device2.clone(),
-            queue2,
-            Box::new(adv_display::compositor::HeadlessCompositor::new(
-                platform_caps(Some(&device2)),
-            )),
-            (640, 480),
-            wake,
-            Some(&dir),
-        )
-        .unwrap();
-        drop(startup2);
+        assert!(!cache_file.try_exists().unwrap());
+        for _ in 0..2 {
+            let (device, queue) = open(false, Some(dir.clone())).unwrap();
+            let persists = device
+                .caps()
+                .features
+                .contains(adv_gpu::Features::PIPELINE_CACHE);
+            let compositor =
+                adv_display::compositor::HeadlessCompositor::new(platform_caps(Some(&device)));
+            let (startup, _ui) = channel_with_cache(
+                device,
+                queue,
+                Box::new(compositor),
+                (640, 480),
+                WakeEvent::new().unwrap(),
+                Some(&dir),
+            )
+            .unwrap();
+            drop(startup);
+            assert_eq!(cache_file.try_exists().unwrap(), persists);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

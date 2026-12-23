@@ -1073,6 +1073,260 @@ fn custom_placement_supports_arbitrary_aspect_and_zoom_clamped_to_view() {
     assert_eq!(clamped, [250., 167., 500., 166.]);
 }
 
+// spec: HOST-VIEW-1
+#[test]
+fn fill_keeps_the_canvas_aspect_and_crops_the_overflow() {
+    // A 4:3 game on a 20:9 view fills the view and crops its top and bottom.
+    let p = run(
+        &frame(),
+        &Settings {
+            view: (2000, 900),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &caps(),
+        &PoolState::default(),
+    );
+    assert_eq!(p.layers.base.dst, rect(0, 0, 2000, 900));
+    // 320x144 of the 320x240 canvas is shown; the 6x prescale crops 288..1152.
+    assert_eq!(p.layers.base.crop, rect(0, 288, 1920, 864));
+    // Pointer mapping uses the scaled canvas rectangle, which extends past
+    // the view: its top is 300 px above the view, so view y=0 maps to y=48.
+    assert_eq!(
+        Placement::Fill.rectangle((2000., 900.), (320, 240)),
+        [0., -300., 2000., 1500.]
+    );
+    assert_eq!(
+        crate::plan::Placement::Fill.rectangle((1600., 900.), (320, 240)),
+        [0., -150., 1600., 1200.]
+    );
+
+    // An exact 5x Fill needs no output pass: the compositor crops and scales
+    // the canvas itself with nearest sampling.
+    let p = run(
+        &frame(),
+        &Settings {
+            view: (1600, 900),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &caps(),
+        &PoolState::default(),
+    );
+    assert!(p.stages.is_empty());
+    assert_eq!(p.layers.base.crop, rect(0, 30, 320, 180));
+    assert_eq!(p.layers.base.dst, rect(0, 0, 1600, 900));
+    assert!(p.layers.base.nearest);
+}
+
+// spec: HOST-VIEW-1
+#[test]
+fn fill_crops_the_sides_of_a_wide_canvas() {
+    let frame = FrameInfo {
+        canvas: (480, 270),
+        damage: Region::whole((480, 270)),
+        ..frame()
+    };
+    let p = run(
+        &frame,
+        &Settings {
+            view: (800, 600),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &caps(),
+        &PoolState::default(),
+    );
+    // A 16:9 canvas on a 4:3 view shows the centered 360x270 columns.
+    assert_eq!(p.layers.base.dst, rect(0, 0, 800, 600));
+    assert_eq!(p.layers.base.crop, rect(120, 0, 720, 540));
+}
+
+// spec: HOST-VIEW-1
+#[test]
+fn fill_prescales_fractional_magnification_on_android() {
+    let p = run(
+        &frame(),
+        &Settings {
+            view: (480, 320),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &CompositorCaps {
+            nearest: false,
+            ..caps()
+        },
+        &PoolState::default(),
+    );
+    let Some(Stage::Output { scale, .. }) = p.stages.first() else {
+        panic!("fractional Fill must prescale before compositor filtering");
+    };
+    assert_eq!(*scale, Scale::Integer { x: 2, y: 2 });
+    assert_eq!(p.layers.base.dst, rect(0, 0, 480, 320));
+    assert_eq!(p.layers.base.crop, rect(0, 26, 640, 426));
+
+    let frame = FrameInfo {
+        canvas: (640, 240),
+        damage: Region::whole((640, 240)),
+        ..frame()
+    };
+    let p = run(
+        &frame,
+        &Settings {
+            view: (641, 240),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &CompositorCaps {
+            nearest: false,
+            ..caps()
+        },
+        &PoolState::default(),
+    );
+    assert!(matches!(
+        p.stages.first(),
+        Some(Stage::Output {
+            scale: Scale::Integer { x: 2, y: 2 },
+            ..
+        })
+    ));
+}
+
+// spec: HOST-VIEW-1
+#[test]
+fn fill_prescales_both_axes_by_one_factor() {
+    // 640x360 on a 1920x1001 view is a 3x cover. The old per-axis integer
+    // prescale chose (3, 2) here and stretched the output to 1920x720.
+    let frame = FrameInfo {
+        canvas: (640, 360),
+        damage: Region::whole((640, 360)),
+        ..frame()
+    };
+    let p = run(
+        &frame,
+        &Settings {
+            view: (1920, 1001),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &CompositorCaps {
+            nearest: false,
+            ..caps()
+        },
+        &PoolState::default(),
+    );
+    assert_eq!(p.layers.base.dst, rect(0, 0, 1920, 1001));
+    // 334 source rows scaled by 3; the small remainder is rounding, not stretch.
+    assert_eq!(p.layers.base.crop, rect(0, 39, 1920, 1002));
+    let Some(Stage::Output { scale, .. }) = p.stages.first() else {
+        panic!("the Android-like capabilities need an output pass");
+    };
+    assert_eq!(*scale, Scale::Integer { x: 3, y: 3 });
+}
+
+// spec: HOST-VIEW-1, AND-APP-11
+#[test]
+fn fill_input_uses_the_latched_crop_with_or_without_an_output_pass() {
+    let frame = FrameInfo {
+        canvas: (640, 360),
+        damage: Region::whole((640, 360)),
+        ..frame()
+    };
+    let settings = Settings {
+        view: (1920, 1001),
+        placement: Placement::Fill,
+        ..settings()
+    };
+    let mut input: Option<[f64; 4]> = None;
+    for nearest in [true, false] {
+        let plan = run(
+            &frame,
+            &settings,
+            &CompositorCaps { nearest, ..caps() },
+            &PoolState::default(),
+        );
+        assert_eq!(plan.stages.is_empty(), nearest);
+        let [left, top, width, height] = plan.input_rectangle(frame.canvas);
+        assert_eq!(left, 0.);
+        assert!((width - 1920.).abs() < 1e-9);
+        // The first rows map through 13..347, not the ideal centered cover.
+        assert_eq!(((2.5 - top) * 360. / height).floor(), 13.);
+        if let Some(previous) = input {
+            for (expected, actual) in previous.into_iter().zip([left, top, width, height]) {
+                assert!((expected - actual).abs() < 1e-9);
+            }
+        }
+        input = Some([left, top, width, height]);
+    }
+}
+
+// spec: HOST-VIEW-3
+#[test]
+fn fill_composes_a_visible_video_border_without_its_picture() {
+    let mut frame = frame();
+    frame.damage = none();
+    frame.video.push(VideoGeometry {
+        id: 7,
+        rect: rect(0, 0, 320, 40),
+        background: Some((rect(0, 0, 320, 60), [0, 0, 0, 255])),
+        source: (320, 40),
+        source_uv: None,
+        changed: true,
+    });
+    let plan = run(
+        &frame,
+        &Settings {
+            view: (2000, 900),
+            placement: Placement::Fill,
+            ..settings()
+        },
+        &caps(),
+        &PoolState::default(),
+    );
+    assert!(plan.layers.solids.is_empty());
+    assert!(plan.layers.video.is_empty());
+    assert!(matches!(plan.stages.first(), Some(Stage::Video { .. })));
+    assert_eq!(plan.damage, cells(&[rect(0, 0, 320, 60)]));
+}
+
+// spec: HOST-VIEW-3
+#[test]
+fn fill_checks_video_uv_after_cropping_for_integer_only_compositors() {
+    let mut frame = frame();
+    frame.video.push(VideoGeometry {
+        id: 7,
+        rect: rect(0, 47, 320, 144),
+        background: None,
+        source: (640, 360),
+        source_uv: Some([0., 0., 1., 1.]),
+        changed: true,
+    });
+    let settings = Settings {
+        view: (2000, 900),
+        placement: Placement::Fill,
+        ..settings()
+    };
+    for fractional_crops in [false, true] {
+        let plan = run(
+            &frame,
+            &settings,
+            &CompositorCaps {
+                fractional_crops,
+                ..caps()
+            },
+            &PoolState::default(),
+        );
+        if fractional_crops {
+            let [_, y, _, h] = plan.layers.video[0].1.source_uv.unwrap();
+            assert!((y * 360. - 2.5).abs() < 0.001);
+            assert!((h * 360. - 357.5).abs() < 0.001);
+        } else {
+            assert!(plan.layers.video.is_empty());
+            assert!(matches!(plan.stages.first(), Some(Stage::Video { .. })));
+        }
+    }
+}
+
 // spec: HOST-VIEW-11, GFX-REC-5
 #[test]
 fn triple_buffered_pool_avoids_mid_burst_growth_and_age_none() {

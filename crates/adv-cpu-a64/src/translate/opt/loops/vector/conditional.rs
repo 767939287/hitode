@@ -2,9 +2,9 @@
 //! computes only the arms that occurred and publishes each last writer.
 
 use super::{
-    Access, BatchBody, BatchEmitter, Builder, Defs, End, FlagKind, Func, IntOp, IntUnary, Loop,
+    Access, BatchBody, BatchEmitter, Builder, Defs, End, FlagKind, Func, IntOp, Known, Loop,
     Memory, Op, OpCode, Paths, Plan, Program, Shape, Stream, Target, Type, Unary, Value, Values,
-    VecUnary, packed_binary,
+    Work, ops,
 };
 use crate::asm::Label;
 use crate::encode::Reg;
@@ -142,35 +142,12 @@ impl Walk<'_> {
                             | FlagKind::Shr,
                         ..
                     } => {}
-                    Op::Int(
-                        IntOp::Add
-                        | IntOp::Sub
-                        | IntOp::And
-                        | IntOp::Or
-                        | IntOp::Xor
-                        | IntOp::Shl
-                        | IntOp::Shr
-                        | IntOp::Sar
-                        | IntOp::Mul,
-                        ..,
-                    ) => {}
-                    Op::IntUnary(
-                        IntUnary::Not
-                        | IntUnary::ZeroExtend8
-                        | IntUnary::ZeroExtend16
-                        | IntUnary::SignExtend8
-                        | IntUnary::SignExtend16,
-                        _,
-                    ) => {}
+                    Op::Int(op, ..) if ops::integer(op).is_some() => {}
+                    Op::IntUnary(op, _) if ops::integer_unary(op) => {}
                     Op::Bits { to, value }
                         if to != Type::F64 && self.func.ty(value) != Type::F64 => {}
-                    Op::Vec(op, ..) if packed_binary(op, false).is_some() => {}
-                    Op::VecUnary(
-                        VecUnary::Shuffle(1, _, false)
-                        | VecUnary::Low64
-                        | VecUnary::ShiftImm(_, 0..=2, _, false),
-                        _,
-                    ) => {}
+                    Op::Vec(op, ..) if ops::packed_binary(op, false).is_some() => {}
+                    Op::VecUnary(op, _) if ops::packed_unary(op, false).is_some() => {}
                     _ => return None,
                 }
             }
@@ -248,11 +225,8 @@ impl BatchBody for Cases {
                 let body = ((emitter.asm().offset() - body_start) / 4) as u32;
                 let tests =
                     self.dispatch.words(left).unwrap() + self.dispatch.words(right).unwrap();
-                emitter.price_class(
-                    self.paths[left].clone(),
-                    self.paths[right].clone(),
-                    test_words + tests + body,
-                );
+                let paths = [left, right].map(|arm| self.paths[arm].clone());
+                emitter.price_class(Work::Paths(paths), test_words + tests + body);
             }
         }
         emitter.asm().bind(exit);
@@ -357,26 +331,23 @@ pub(super) fn recognize(
         })
         .collect();
     let values = Values {
+        known: Known::default(),
         func,
         defs,
         loop_: lp,
         paths: &paths,
         stable,
+        retained: BTreeMap::new(),
+        sums: BTreeMap::new(),
+        totals: BTreeMap::new(),
+        echoes: BTreeMap::new(),
         reduction: None,
     };
     let shape = Shape::Packed(8);
     let backwards = first.stride < 0;
     let mut inputs = Vec::new();
     let mut program = |build: &mut dyn FnMut(&mut Builder<'_>) -> Option<()>| {
-        let mut b = Builder {
-            values: &values,
-            shape,
-            mapped: BTreeMap::new(),
-            checked: std::collections::BTreeSet::new(),
-            insts: Vec::new(),
-            next: 0,
-            bindings: BTreeMap::new(),
-        };
+        let mut b = Builder::new(&values, shape);
         b.read_inputs(groups)?;
         build(&mut b)?;
         let allocated = b.live_code()?;
@@ -386,6 +357,7 @@ pub(super) fn recognize(
         }));
         Some(Program {
             shape,
+            backwards,
             preheader: allocated.preheader,
             code: allocated.body,
             unroll2: None,
@@ -395,14 +367,13 @@ pub(super) fn recognize(
     let tests = program(&mut |b| {
         let loads = b.mapped.clone();
         for (test, (value, bindings)) in walk.tests.iter().enumerate() {
-            b.bindings.clone_from(bindings);
+            b.bind(bindings, &loads);
             let condition = b.compare(*value)?;
             let mut bits = b.binary(condition.op, condition.left, condition.right);
             if condition.inverted {
                 bits = b.emit(OpCode::Unary(Unary::Not), vec![bits]);
             }
             b.effect(OpCode::ClassTest(test as u8), vec![bits]);
-            b.mapped.clone_from(&loads);
         }
         Some(())
     })?;
@@ -411,76 +382,7 @@ pub(super) fn recognize(
         let mut row = Vec::new();
         for (b, right) in walk.arms.iter().enumerate() {
             row.push(program(&mut |builder| {
-                let mut stores = Vec::new();
-                let mut outputs = Vec::new();
-                let mut publish = [Vec::new(), Vec::new()];
-                for &(param, returned) in &lp.carried {
-                    if lp.ivs.iter().any(|iv| iv.base == param) {
-                        continue;
-                    }
-                    let ty = func.ty(param);
-                    if ty == Type::I32
-                        && let (Some((k0, s0)), Some((k1, s1))) = (
-                            transform(defs, left, returned, param),
-                            transform(defs, right, returned, param),
-                        )
-                    {
-                        let (keep, set) = (k0 & k1, (s0 & k1) | s1);
-                        if (keep, set) != (u32::MAX, 0) {
-                            outputs.push((OpCode::Update(param, keep, set), Vec::new()));
-                        }
-                        continue;
-                    }
-                    let lane = usize::from(right.value(returned) != param);
-                    let arm = [left, right][lane];
-                    let value = arm.value(returned);
-                    if value != param {
-                        publish[lane].push((param, value, ty));
-                    }
-                }
-                let loads = builder.mapped.clone();
-                let first = usize::from(a == b);
-                for (lane, arm) in [(0usize, left), (1, right)].into_iter().skip(first) {
-                    builder.bindings.clone_from(&arm.bindings);
-                    if let Some(s) = arm.store {
-                        let Access::Store(value) = s.access else {
-                            unreachable!()
-                        };
-                        let value = builder.packed(value)?;
-                        if a == b {
-                            stores.push((
-                                OpCode::Store(Memory {
-                                    stream: s,
-                                    count: 1,
-                                }),
-                                value,
-                            ));
-                        } else {
-                            stores.push((OpCode::LaneStore(s, lane as u32), value));
-                        }
-                    }
-                    for &(param, value, ty) in &publish[lane] {
-                        let value = match ty {
-                            Type::I32 => builder.scalar(value, u32::MAX)?,
-                            Type::V128 => builder.packed(value)?,
-                            _ => return None,
-                        };
-                        let physical = lane as u32 ^ u32::from(backwards);
-                        outputs.push((OpCode::Publish(param, physical, ty), vec![value]));
-                    }
-                    builder.mapped.clone_from(&loads);
-                }
-                for (op, value) in stores {
-                    builder.effect(op, vec![value]);
-                }
-                for (op, values) in outputs {
-                    builder.effect(op, values);
-                }
-                let debit = left.charge + right.charge;
-                if debit != 0 {
-                    builder.effect(OpCode::Debit(debit), Vec::new());
-                }
-                Some(())
+                pair(builder, [left, right], a == b, backwards)
             })?);
         }
         cases.push(row);
@@ -491,7 +393,9 @@ pub(super) fn recognize(
         name: "conditional",
         lanes: 2,
         inputs,
-        conditional: true,
+        arm_pairs: true,
+        exclusive: Some(first),
+        echoes: Vec::new(),
         body: Box::new(Cases {
             tests,
             dispatch,
@@ -500,4 +404,83 @@ pub(super) fn recognize(
             paths: walk.arms.into_iter().map(|arm| arm.path).collect(),
         }),
     })
+}
+
+/// Two iterations that take the arms `left` and `right`.
+fn pair(
+    builder: &mut Builder<'_>,
+    [left, right]: [&Arm; 2],
+    same: bool,
+    backwards: bool,
+) -> Option<()> {
+    let values = builder.values;
+    let mut stores = Vec::new();
+    let mut outputs = Vec::new();
+    let mut publish = [Vec::new(), Vec::new()];
+    for &(param, returned) in &values.loop_.carried {
+        if values.loop_.ivs.iter().any(|iv| iv.base == param) {
+            continue;
+        }
+        let ty = values.func.ty(param);
+        if ty == Type::I32
+            && let (Some((k0, s0)), Some((k1, s1))) = (
+                transform(values.defs, left, returned, param),
+                transform(values.defs, right, returned, param),
+            )
+        {
+            let (keep, set) = (k0 & k1, (s0 & k1) | s1);
+            if (keep, set) != (u32::MAX, 0) {
+                outputs.push((OpCode::Update(param, keep, set), Vec::new()));
+            }
+            continue;
+        }
+        let lane = usize::from(right.value(returned) != param);
+        let arm = [left, right][lane];
+        let value = arm.value(returned);
+        if value != param {
+            publish[lane].push((param, value, ty));
+        }
+    }
+    let loads = builder.mapped.clone();
+    let first = usize::from(same);
+    for (lane, arm) in [(0usize, left), (1, right)].into_iter().skip(first) {
+        builder.bind(&arm.bindings, &loads);
+        if let Some(s) = arm.store {
+            let Access::Store(value) = s.access else {
+                unreachable!()
+            };
+            let value = builder.packed(value)?;
+            if same {
+                stores.push((
+                    OpCode::Store(Memory {
+                        stream: s,
+                        count: 1,
+                    }),
+                    value,
+                ));
+            } else {
+                stores.push((OpCode::LaneStore(s, lane as u32), value));
+            }
+        }
+        for &(param, value, ty) in &publish[lane] {
+            let value = match ty {
+                Type::I32 => builder.scalar(value, u32::MAX)?,
+                Type::V128 => builder.packed(value)?,
+                _ => return None,
+            };
+            let physical = lane as u32 ^ u32::from(backwards);
+            outputs.push((OpCode::Publish(param, physical, ty), vec![value]));
+        }
+    }
+    for (op, value) in stores {
+        builder.effect(op, vec![value]);
+    }
+    for (op, values) in outputs {
+        builder.effect(op, values);
+    }
+    let debit = left.charge + right.charge;
+    if debit != 0 {
+        builder.effect(OpCode::Debit(debit), Vec::new());
+    }
+    Some(())
 }

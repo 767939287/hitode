@@ -132,6 +132,12 @@ impl Stream {
     pub fn write(self) -> bool {
         matches!(self.access, Access::Store(_))
     }
+
+    /// Whether both store to one place.
+    fn shares_place(self, store: Self) -> bool {
+        self.write()
+            && (self.addr, self.stride, self.width) == (store.addr, store.stride, store.width)
+    }
 }
 
 /// The blocks are in topological order inside the iteration.
@@ -185,6 +191,24 @@ impl Loop {
                 && matches!(offset, 0 | 4))
             .then(|| (value, offset * 8))
         })
+    }
+
+    /// How many iterations before each of these loads its place is stored to,
+    /// if one group of stores does that for all of them.
+    fn lag(&self, reads: &[(usize, Stream)], writes: &[(usize, Stream)]) -> Option<u32> {
+        let (read, write) = (reads[0].1, writes[0].1);
+        if read.write()
+            || !write.write()
+            || read.stride == 0
+            || reads.len() != writes.len()
+            || (read.stride, read.width, read.addr.origin())
+                != (write.stride, write.width, write.addr.origin())
+        {
+            return None;
+        }
+        let distance = write.addr.offset.wrapping_sub(read.addr.offset) as i32;
+        let lag = distance.checked_div(read.stride)?;
+        (lag > 0 && distance % read.stride == 0).then_some(lag as u32)
     }
 
     fn groups(&self) -> Vec<Vec<(usize, Stream)>> {
@@ -636,13 +660,29 @@ pub(super) trait BatchBody {
     fn is_float(&self) -> bool {
         false
     }
+    /// The blocks that make an iteration one of those that store.
+    fn through(&self) -> &[Block] {
+        &[]
+    }
+    /// Whether its cost or that of a case can exceed the scalar loop's.
+    fn priced(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct Plan {
     pub name: &'static str,
     pub lanes: u8,
     pub inputs: Vec<Value>,
-    pub conditional: bool,
+    /// Whether a batch is a pair of arms, whose reads all precede their
+    /// stores.
+    pub arm_pairs: bool,
+    /// Every store to this one's place is on a path that excludes the others
+    /// and does not read the place later.
+    pub exclusive: Option<Stream>,
+    /// The first streams of a group of loads and of the group that stores to
+    /// the same places in earlier iterations, which the body accounts for.
+    pub echoes: Vec<(usize, usize)>,
     pub body: Box<dyn BatchBody>,
 }
 
@@ -674,7 +714,9 @@ pub(super) struct Batch {
 
 impl Batch {
     pub fn priced(&self) -> bool {
-        self.plan.conditional
+        self.plan.arm_pairs
+            || !self.plan.echoes.is_empty()
+            || self.plan.body.priced()
             || self.loop_.trip.sign
             || self.loop_.streams.iter().any(|s| s.stride == 0)
     }
@@ -692,19 +734,17 @@ impl Batch {
 
     fn new(func: &Func, loop_: Loop, plan: Plan) -> Option<Self> {
         let mut groups = loop_.groups();
-        if plan.conditional {
-            let mut stores = Vec::new();
+        if plan.arm_pairs {
             groups.retain(|group| {
-                let stream = group[0].1;
-                if !stream.write() {
-                    return !group.iter().all(|&(_, s)| loop_.covering_read(s).is_some());
-                }
-                let range = (stream.addr, stream.stride, stream.width);
-                if stores.contains(&range) {
-                    return false;
-                }
-                stores.push(range);
-                true
+                group[0].1.write() || !group.iter().all(|&(_, s)| loop_.covering_read(s).is_some())
+            });
+        }
+        if let Some(store) = plan.exclusive {
+            // The last store in order follows every read of the paths.
+            let last = loop_.streams.iter().rposition(|s| s.shares_place(store));
+            groups.retain(|group| {
+                let (at, s) = group[0];
+                !s.shares_place(store) || Some(at) == last
             });
         }
         let backwards = groups
@@ -741,7 +781,10 @@ impl Batch {
                 } else {
                     (group, other)
                 };
-                let in_place = plan.conditional
+                if plan.echoes.contains(&(reads[0].0, writes[0].0)) {
+                    continue;
+                }
+                let in_place = plan.arm_pairs
                     && !reads[0].1.write()
                     && reads[0].1.stride != 0
                     && spans[a].step == spans[b].step

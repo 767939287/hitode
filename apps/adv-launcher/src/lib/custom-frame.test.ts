@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  ASPECT_PRESETS,
   contentArea,
   customRect,
   formatAspect,
@@ -54,6 +55,13 @@ describe("custom frame geometry", () => {
     const area = contentArea(base);
     const shrunk = customRect(area, 1600, 850);
     assert.equal(arrange({ ...base, game: shrunk }).kind, "side");
+  });
+
+  it("offers an exact full-size 3:2 tablet preset", () => {
+    const preset = ASPECT_PRESETS.find(({ label }) => label === "3:2");
+    assert.ok(preset);
+    const area = { x: 0, y: 0, width: 2400, height: 1600 };
+    assert.deepEqual(customRect(area, preset.aspect, 1000), area);
   });
 
   it("formats standard and arbitrary aspect labels", () => {

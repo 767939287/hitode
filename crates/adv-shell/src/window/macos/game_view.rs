@@ -106,7 +106,7 @@ impl GameView {
             .map_or(1.0, |window| window.backingScaleFactor());
 
         if let Some(p) = hub.placement.get() {
-            let [x, y, width, height] = p.rectangle.map(|v| f64::from(v) / scale);
+            let [x, y, width, height] = p.input_rectangle.map(|v| v / scale);
             return Viewport {
                 x,
                 y,

@@ -90,8 +90,9 @@
   let backspaceHoldTimer: ReturnType<typeof setTimeout> | undefined;
   let backspaceRepeatTimer: ReturnType<typeof setInterval> | undefined;
 
-  type Scale = "int" | "fit" | "stretch" | "custom";
-  let scale = $state<Scale>(untrack(() => playback(gameId).scale));
+  type Scale = "int" | "fit" | "stretch" | "fill" | "custom";
+  let selectedScale = $state<Scale>();
+  const scale = $derived(selectedScale ?? playback(gameId).scale);
   let customAspect = $state<number>(untrack(() => playback(gameId).customAspect));
   let customZoom = $state<number>(untrack(() => playback(gameId).customZoom));
   let naturalAspect = $state<number | null>(null);
@@ -288,11 +289,11 @@
       const seeded = seedCustomFromCurrent();
       customAspect = seeded.aspect;
       customZoom = seeded.zoom;
-      scale = value;
+      selectedScale = value;
       updateOverrides({ scale: value, customAspect: seeded.aspect, customZoom: seeded.zoom });
       return;
     }
-    scale = value;
+    selectedScale = value;
     updateOverrides({ scale: value });
   }
 
@@ -301,7 +302,7 @@
     const nextZoom = clampZoom(zoom);
     customAspect = nextAspect;
     customZoom = nextZoom;
-    if (scale !== "custom") scale = "custom";
+    selectedScale = "custom";
     updateOverrides({ scale: "custom", customAspect: nextAspect, customZoom: nextZoom });
   }
 
@@ -333,7 +334,7 @@
       gestures: { top: 0, right: 0, bottom: 21, left: 0 },
     };
     const area = contentArea(base);
-    if (scale === "stretch") return { ...base, game: area };
+    if (scale === "stretch" || scale === "fill") return { ...base, game: area };
     if (scale === "custom") return { ...base, game: customRect(area, customAspect, customZoom) };
     const gw = Math.min(area.width, Math.round((area.height * 4) / 3));
     const gh = Math.min(area.height, Math.round((gw * 3) / 4));
@@ -377,12 +378,14 @@
           { value: "int", label: t("整数倍") },
           { value: "fit", label: t("适应") },
           { value: "stretch", label: t("拉伸") },
+          { value: "fill", label: t("铺满") },
           { value: "custom", label: t("自定义") },
         ]
       : [
           { value: "int", label: t("整数倍") },
           { value: "fit", label: t("适应") },
           { value: "stretch", label: t("拉伸") },
+          { value: "fill", label: t("铺满") },
         ],
   );
 
@@ -1202,6 +1205,7 @@
       zoom={customZoom}
       {naturalAspect}
       onchange={updateCustomFrame}
+      onfill={() => { pickScale("fill"); editingFrame = false; }}
       ondone={() => (editingFrame = false)}
     />
   {:else if phone && editingKeys && activeProfile}
@@ -1447,6 +1451,10 @@
     height: 448px;
   }
   .f-stretch {
+    width: 100%;
+    height: 100%;
+  }
+  .f-fill {
     width: 100%;
     height: 100%;
   }

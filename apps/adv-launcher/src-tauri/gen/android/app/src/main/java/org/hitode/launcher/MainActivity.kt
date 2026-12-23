@@ -645,7 +645,7 @@ class MainActivity : TauriActivity() {
 
     external fun nativeSurfaceCreated(surface: Surface, width: Int, height: Int)
     external fun nativeSurfaceChanged(surface: Surface, width: Int, height: Int)
-    external fun nativeSurfaceDestroyed(surface: Surface, width: Int, height: Int)
+    external fun nativeSurfaceDestroyed()
     /** Called by the native trackpad cursor (AND-APP-14). */
     /**
      * Opens an external-storage volume folder in the system Files app

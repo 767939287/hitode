@@ -623,13 +623,11 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeSurfaceChange
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeSurfaceDestroyed(
-    env: JNIEnv<'_>,
+    _env: JNIEnv<'_>,
     _activity: JObject<'_>,
-    surface: JObject<'_>,
-    width: jint,
-    height: jint,
 ) {
-    with_surface(&env, &surface, width, height, forward_surface_destroyed);
+    // AND-APP-10: detach even if the Java Surface no longer has a native window.
+    crate::game::surface(None, 0, 0);
 }
 
 /// The container's size, display cutouts as (x, y, width, height) runs,
@@ -872,10 +870,6 @@ fn forward_surface_created(window: NonNull<ANativeWindow>, width: u32, height: u
 
 fn forward_surface_changed(window: NonNull<ANativeWindow>, width: u32, height: u32) {
     crate::game::surface(Some(window), width, height);
-}
-
-fn forward_surface_destroyed(_window: NonNull<ANativeWindow>, _width: u32, _height: u32) {
-    crate::game::surface(None, 0, 0);
 }
 
 fn forward_pause() {

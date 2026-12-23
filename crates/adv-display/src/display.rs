@@ -151,6 +151,7 @@ pub struct Publication {
     pub published_at: Instant,
     pub canvas: (u32, u32),
     pub placement: Rect,
+    pub input_rectangle: [f64; 4],
     pub nearest: bool,
     pub cursor_regions: Vec<(Rect, bool)>,
     /// Each window layer's place in the view and its size in window pixels.
@@ -774,7 +775,6 @@ impl Display {
                     (record, self.settings.damage_overlay, None),
                     &mut diagnostic_layers,
                     &mut images,
-                    &self.screen,
                     #[cfg(target_os = "macos")]
                     None,
                 )?;
@@ -957,7 +957,6 @@ impl Display {
                 (&pending.record, self.settings.damage_overlay, upscaling),
                 &mut layers,
                 &mut pending.images,
-                &self.screen,
                 #[cfg(target_os = "macos")]
                 Some(&self.damage_hud),
             )?;
@@ -972,7 +971,13 @@ impl Display {
             Instant::now(),
         );
         if let Err(error) = presented {
-            self.discard(pending, None);
+            if cfg!(target_os = "android") && error == crate::compositor::Error::SurfaceLost {
+                // SurfaceControl failed before taking the images. Keep the
+                // encoded frame for the new compositor, even without a new guest frame.
+                self.held = Some(pending);
+            } else {
+                self.discard(pending, None);
+            }
             return Err(Error::Compositor(error));
         }
         let record = &mut pending.record;
@@ -1042,6 +1047,7 @@ impl Display {
                         published_at: self.origin + r.published_at,
                         canvas: r.frame.canvas,
                         placement: r.plan.layers.base.dst,
+                        input_rectangle: r.plan.input_rectangle(r.frame.canvas),
                         nearest: r.plan.layers.base.nearest,
                         windows: r
                             .plan

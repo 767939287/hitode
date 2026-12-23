@@ -2298,7 +2298,9 @@ fn vector_image(width: u8) -> Image {
 }
 
 fn vector_install(trial: &mut Trial<'_>, at: CpuState, lanes: u8) {
-    let compiled = crate::jit_map::collect_vectorized(|| assert!(trial.try_install_at(at)));
+    let compiled = crate::jit_map::collect_vectorized(|| {
+        assert!(trial.try_install_at(at), "{}", trial.context)
+    });
     assert!(
         compiled.contains(&(trial.head, lanes)),
         "{}: expected {lanes} vector lanes, got {compiled:?}",
@@ -4430,6 +4432,1576 @@ fn vector_conditional_stores_match_every_ordered_arm_pair() {
     }
 }
 
+/// Loops whose first flags come from an operation that keeps some of the last
+/// iteration's.
+// spec: A64-FLAG-3, A64-OPT-6
+#[test]
+fn loops_that_start_with_a_shift_keep_exact_flags() {
+    type Start = (&'static str, fn(&mut CodeAssembler));
+    const STARTS: [Start; 9] = [
+        ("shr 1", |a| a.shr(eax, 1).unwrap()),
+        ("shr 24", |a| a.shr(eax, 24).unwrap()),
+        ("shl 1", |a| a.shl(eax, 1).unwrap()),
+        ("shl 31", |a| a.shl(eax, 31).unwrap()),
+        ("sar 7", |a| a.sar(eax, 7).unwrap()),
+        ("shr al, 8", |a| a.shr(al, 8).unwrap()),
+        ("shl ax, 20", |a| a.shl(ax, 20).unwrap()),
+        ("shr al, 9", |a| a.shr(al, 9).unwrap()),
+        ("sahf", |a| a.sahf().unwrap()),
+    ];
+    let mut faults = 0;
+    for (name, start) in STARTS {
+        // The latch leaves OF and AF of the last `add`, or writes them.
+        for writes in [false, true] {
+            let image = Image::loop_body(|a, head, _| {
+                let mut skip = a.create_label();
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                start(a);
+                a.jz(skip).unwrap();
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.set_label(&mut skip).unwrap();
+                if writes {
+                    a.add(esi, 4).unwrap();
+                    a.add(edi, 4).unwrap();
+                    latch(a, head);
+                } else {
+                    a.lea(esi, dword_ptr(esi + 4)).unwrap();
+                    a.lea(edi, dword_ptr(edi + 4)).unwrap();
+                    a.add(ebx, dword_ptr(esi)).unwrap();
+                    a.mov(eax, dword_ptr(esi)).unwrap();
+                    a.and(ah, 0xbf).unwrap();
+                    a.add(ebx, dword_ptr(esi)).unwrap();
+                    a.sahf().unwrap();
+                    a.jnz(head).unwrap();
+                }
+            });
+            let cpu = initial(150);
+            let context = format!("{name}, latch writes {writes}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &vector_data(41)).unwrap();
+            });
+            assert!(trial.try_install_at(cpu.clone()), "{}", trial.context);
+            for fuel in [37, 1, 2, 3, 5, 7, 11, 100, 401] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+            // A store that faults sees what the last iteration left.
+            let boundary = SPECIAL + HOST_PAGE as u32;
+            for stored in 1..12 {
+                let mut cpu = cpu.clone();
+                cpu.regs[7] = boundary - 4 * stored;
+                let context = format!("{name}, latch writes {writes}, fault after {stored}");
+                let extra = [(SPECIAL, HOST_PAGE)];
+                let mut trial = Trial::new(&image, &cpu, context, &extra, |m| {
+                    m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                    m.protect(boundary, HOST_PAGE, READ).unwrap();
+                    m.write(DATA, &vector_data(41)).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+                assert_eq!(outcome, trial.reference.run(trial.stop, 30_000).unwrap());
+                // Some of these never store, and a budget may end anywhere.
+                if matches!(outcome, RunOutcome::WriteFault { .. }) {
+                    faults += 1;
+                    trial.same_state();
+                }
+            }
+        }
+    }
+    assert!(faults > 100, "{faults}");
+}
+
+/// A pixel of so many bytes that a strip of so many lanes copies unless its
+/// key test skips it.
+type Keyed = (&'static str, u32, u8, fn(&mut CodeAssembler, CodeLabel));
+
+const KEYED: [Keyed; 17] = [
+    ("dword key", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x00ff_00ff).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("dword key in a register", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("zero dword", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, ebx).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("stores the key only", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(skip).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+    ("unsigned threshold", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x0100_0000).unwrap();
+        a.jb(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("half of both", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(edx, dword_ptr(edi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.and(eax, 0x00fe_fefe).unwrap();
+        a.and(edx, 0x00fe_fefe).unwrap();
+        a.add(eax, edx).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a copy of every pixel as well", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi + 2048), eax).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("word key", 2, 8, |a, skip| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("byte key", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("zero byte", 1, 16, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.test(al, al).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("half of a target read late", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(edx, dword_ptr(edi)).unwrap();
+        a.and(eax, 0x00fe_fefe).unwrap();
+        a.and(edx, 0x00fe_fefe).unwrap();
+        a.add(eax, edx).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two registers of the last stored pixel", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(edx, dword_ptr(edi)).unwrap();
+        a.lea(ebp, dword_ptr(eax + edx)).unwrap();
+        a.mov(dword_ptr(edi), ebp).unwrap();
+    }),
+    ("half of a 16-bit target", 2, 8, |a, skip| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.movzx(edx, word_ptr(edi)).unwrap();
+        a.and(eax, 0xf7de).unwrap();
+        a.and(edx, 0xf7de).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.shr(edx, 1).unwrap();
+        a.add(eax, edx).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("low word of a register", 2, 8, |a, skip| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dx, word_ptr(edi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.and(eax, 0xffff).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("low byte of a register", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dl, byte_ptr(edi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a register wider than a pixel", 1, 8, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.shl(edx, 8).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("weighted bytes", 1, 8, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.movzx(edx, byte_ptr(edi)).unwrap();
+        a.lea(edx, dword_ptr(edx + edx * 2)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.shr(eax, 2).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+];
+
+/// More than one test for each pixel.
+const TESTED: [Keyed; 14] = [
+    ("key, then alpha", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.shr(edx, 24).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(ebp, dword_ptr(edi)).unwrap();
+        a.imul_2(ebp, edx).unwrap();
+        a.add(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("clear, opaque or blended", 4, 4, |a, skip| {
+        let mut blend = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.shr(edx, 24).unwrap();
+        a.jz(skip).unwrap();
+        a.cmp(edx, 255).unwrap();
+        a.jne(blend).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.jmp(skip).unwrap();
+        a.set_label(&mut blend).unwrap();
+        a.mov(ebp, dword_ptr(edi)).unwrap();
+        a.and(ebp, 0x00fe_fefe).unwrap();
+        a.shr(ebp, 1).unwrap();
+        a.add(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two ways to one store", 4, 4, |a, skip| {
+        let mut copy = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x0100_0000).unwrap();
+        a.jb(skip).unwrap();
+        a.cmp(eax, 0xff00_0000u32).unwrap();
+        a.jae(copy).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(edx, dword_ptr(edi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.set_label(&mut copy).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("either of two keys", 4, 4, |a, skip| {
+        let mut store = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(store).unwrap();
+        a.cmp(dword_ptr(edi), 0).unwrap();
+        a.jne(skip).unwrap();
+        a.set_label(&mut store).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("negative", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.js(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("not negative", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0).unwrap();
+        a.jns(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("negative difference", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x0080_0000).unwrap();
+        a.js(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("signed after a zero test", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jle(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a clamp after the key", 1, 8, |a, skip| {
+        let mut fits = a.create_label();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.movzx(edx, byte_ptr(edi)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.cmp(eax, 255).unwrap();
+        a.jbe(fits).unwrap();
+        a.mov(eax, 255).unwrap();
+        a.set_label(&mut fits).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a clamp before the key", 1, 16, |a, skip| {
+        let mut fits = a.create_label();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(eax, 0x30).unwrap();
+        a.jae(fits).unwrap();
+        a.mov(eax, 0x30).unwrap();
+        a.nop().unwrap();
+        a.nop().unwrap();
+        a.set_label(&mut fits).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("two word tests", 2, 8, |a, skip| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.movzx(edx, word_ptr(edi)).unwrap();
+        a.cmp(edx, 0x400).unwrap();
+        a.jb(skip).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("two byte tests", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dl, byte_ptr(edi)).unwrap();
+        a.cmp(dl, 2).unwrap();
+        a.jb(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a register set without a store", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.lea(edx, dword_ptr(eax + 7)).unwrap();
+    }),
+    ("a byte register set without a store", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.mov(dl, al).unwrap();
+        a.nop().unwrap();
+    }),
+];
+
+fn keyed_image((_, width, _, pixel): Keyed, down: bool) -> Image {
+    Image::loop_body(|a, head, _| {
+        let mut skip = a.create_label();
+        pixel(a, skip);
+        a.set_label(&mut skip).unwrap();
+        let step = if down { -(width as i32) } else { width as i32 };
+        a.add(esi, step).unwrap();
+        a.add(edi, step).unwrap();
+        latch(a, head);
+    })
+}
+
+/// Pixels in runs that skip, runs that store, and strips that mix both.
+fn keyed_data((name, width, ..): Keyed) -> Vec<u8> {
+    let mut rng = Rng(0xc010);
+    let key = if name.starts_with("zero byte") {
+        0
+    } else {
+        0x00ff_00ffu32
+    };
+    (0..4096 / width)
+        .flat_map(|n| {
+            let skips = match n / 64 % 4 {
+                0 => true,
+                1 => false,
+                2 => rng.next().is_multiple_of(2),
+                _ => rng.next().is_multiple_of(9),
+            };
+            let alpha = match n / 16 % 4 {
+                0 => 1,
+                1 => 255,
+                2 => 0,
+                _ => rng.next() as u32 % 256,
+            };
+            let pixel = if skips {
+                key
+            } else {
+                rng.next() as u32 & 0x00ff_ffff | (alpha << 24)
+            };
+            pixel.to_le_bytes().into_iter().take(width as usize)
+        })
+        .collect()
+}
+
+fn keyed_state(count: u32) -> CpuState {
+    let mut cpu = initial(count);
+    cpu.regs[2] = 0x1234_5678;
+    cpu.regs[3] = 0x00ff_00ff;
+    cpu
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_keyed_copies_store_only_the_lanes_that_store() {
+    for keyed in KEYED.into_iter().chain(TESTED) {
+        let (name, width, lanes, _) = keyed;
+        let mut data = keyed_data(keyed);
+        // The scalar tail skips its pixels, so it sets no register anew.
+        let key = data[..32].to_vec();
+        data[968..1000].copy_from_slice(&key);
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            for (count, in_place, fuel) in [
+                (1000 / width, false, None),
+                (1000 / width + 3, false, Some(700)),
+                (1000 / width, true, None),
+            ] {
+                let mut cpu = keyed_state(count);
+                if in_place {
+                    cpu.regs[7] = DATA;
+                }
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} in place {in_place} fuel {fuel:?}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(OUTPUT, &vector_data(77)).unwrap();
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, lanes);
+                if let Some(fuel) = fuel {
+                    trial.compare(fuel);
+                }
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                let cases = if name.ends_with("without a store") {
+                    &counts[..0]
+                } else {
+                    &counts[4..7]
+                };
+                assert!(
+                    counts[3] > 0 && cases.iter().all(|&n| n > 0),
+                    "{}: {counts:?}",
+                    trial.context
+                );
+            }
+        }
+    }
+}
+
+/// Registers that add up something of each pixel.
+const SUMS: [Keyed; 43] = [
+    ("sum of bytes", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("sum of words", 2, 8, |a, _| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("sum of dwords", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("byte checksum", 1, 16, |a, _| {
+        a.add(dl, byte_ptr(esi)).unwrap();
+    }),
+    ("word checksum", 2, 8, |a, _| {
+        a.add(dx, word_ptr(esi)).unwrap();
+    }),
+    ("difference of dwords", 4, 4, |a, _| {
+        a.sub(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("difference of bytes", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.sub(edx, eax).unwrap();
+    }),
+    ("exclusive or of dwords", 4, 4, |a, _| {
+        a.xor(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("exclusive or of words", 2, 8, |a, _| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.xor(edx, eax).unwrap();
+    }),
+    ("exclusive or of byte registers", 1, 16, |a, _| {
+        a.xor(dl, byte_ptr(esi)).unwrap();
+    }),
+    ("sum past a byte", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.lea(edx, dword_ptr(edx + eax * 2 + 1)).unwrap();
+    }),
+    ("sum and difference", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.sub(edx, ebx).unwrap();
+    }),
+    ("count of keys", 1, 16, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.inc(edx).unwrap();
+    }),
+    ("count down of others", 2, 8, |a, skip| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.dec(edx).unwrap();
+    }),
+    ("three less for each key", 1, 16, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.add(edx, -3).unwrap();
+    }),
+    ("count of stored pixels", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.inc(edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two sums of a choice", 4, 4, |a, skip| {
+        let mut other = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(other).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, 3).unwrap();
+        a.jmp(skip).unwrap();
+        a.set_label(&mut other).unwrap();
+        a.sub(edx, 5).unwrap();
+    }),
+    ("stored byte totals", 1, 16, |a, _| {
+        a.add(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("stored word totals", 2, 8, |a, _| {
+        a.add(dx, word_ptr(esi)).unwrap();
+        a.mov(word_ptr(edi), dx).unwrap();
+    }),
+    ("stored dword totals", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+    ("stored byte differences", 1, 16, |a, _| {
+        a.sub(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("stored chain of exclusive or", 1, 16, |a, _| {
+        a.xor(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("total stored before the addition", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("stored counter", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.add(edx, 7).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("sum of sums", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("hash of bytes", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.imul_3(edx, edx, 31).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("hash with a shift", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(ebx, edx).unwrap();
+        a.shl(ebx, 5).unwrap();
+        a.add(edx, ebx).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("hash that adds first", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(edx, 77).unwrap();
+        a.imul_3(edx, edx, 0x0101_0193).unwrap();
+        a.sub(edx, 5).unwrap();
+    }),
+    ("hash of words in a word", 2, 8, |a, _| {
+        a.mov(ax, dx).unwrap();
+        a.shl(ax, 4).unwrap();
+        a.sub(ax, dx).unwrap();
+        a.add(ax, word_ptr(esi)).unwrap();
+        a.mov(dx, ax).unwrap();
+    }),
+    ("rotating checksum", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.rol(edx, 5).unwrap();
+        a.xor(edx, eax).unwrap();
+    }),
+    ("checksum that rotates last", 4, 4, |a, _| {
+        a.xor(edx, dword_ptr(esi)).unwrap();
+        a.xor(edx, 0x1234_5678).unwrap();
+        a.ror(edx, 7).unwrap();
+    }),
+    ("congruential key", 1, 4, |a, _| {
+        a.imul_3(edx, edx, 0x343fd).unwrap();
+        a.add(edx, 0x0026_9ec3).unwrap();
+        a.mov(eax, edx).unwrap();
+        a.shr(eax, 16).unwrap();
+        a.xor(al, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("congruential key used first", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.imul_3(edx, edx, 0x0019_660d).unwrap();
+        a.add(edx, 0x3c6e_f35f).unwrap();
+    }),
+    ("key that only multiplies", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.imul_3(edx, edx, 0x0001_0dcd).unwrap();
+    }),
+    ("rotating key", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.rol(edx, 3).unwrap();
+    }),
+    ("rotating key with a constant", 4, 4, |a, _| {
+        a.ror(edx, 11).unwrap();
+        a.xor(edx, 0x5bd1_e995).unwrap();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("key that takes in the text", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.imul_3(edx, edx, 0x0101_0193).unwrap();
+        a.add(edx, eax).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("byte key", 1, 16, |a, _| {
+        a.mov(al, dl).unwrap();
+        a.shl(al, 2).unwrap();
+        a.add(dl, al).unwrap();
+        a.add(dl, 0x35).unwrap();
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.xor(al, dl).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("two sums over each other", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("wide sum of dwords", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.adc(ebp, 0).unwrap();
+    }),
+    ("wide sum of bytes", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.adc(ebp, 7).unwrap();
+    }),
+    ("wide difference of dwords", 4, 4, |a, _| {
+        a.sub(edx, dword_ptr(esi)).unwrap();
+        a.sbb(ebp, 0).unwrap();
+    }),
+    ("sum and last of the stored pixels", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.add(dl, al).unwrap();
+        a.mov(ebp, eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_leave_every_bit_exact() {
+    for keyed in SUMS {
+        let (name, width, lanes, _) = keyed;
+        let data = vector_data(0x5d).into_iter().zip(keyed_data(keyed));
+        // Runs of keys between bytes that reach every bit.
+        let data = data
+            .enumerate()
+            .map(|(n, (any, pixel))| if n / 48 % 3 == 0 { pixel } else { any })
+            .collect::<Vec<_>>();
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            for (count, fuel) in [(1000 / width, 0), (1000 / width + 1, 333), (3, 0)] {
+                let mut cpu = keyed_state(count);
+                cpu.regs[2] = 0xffff_fff0;
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} count {count}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, lanes);
+                trial.compare(fuel);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(count == 3 || counts[3] > 0, "{}: {counts:?}", trial.context);
+            }
+        }
+    }
+}
+
+/// Pixels that add to one stored earlier: the bytes from one iteration to the
+/// next, and an iteration that moves up or down.
+type Echoed = (&'static str, u32, fn(&mut CodeAssembler, i32));
+const ECHOES: [Echoed; 15] = [
+    ("bytes one apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes two apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes three apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 3 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes four apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 4 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes eight apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 8 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("exclusive or of bytes", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.xor(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("words", 2, |a, sign| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.movzx(edx, word_ptr(edi - 2 * sign)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("words three apart", 2, |a, sign| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.add(ax, word_ptr(edi - 6 * sign)).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("dwords", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.sub(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("dwords two apart", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 8 * sign)).unwrap();
+        a.add(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a counter in memory", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.add(eax, 5).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two counters in memory", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 8 * sign)).unwrap();
+        a.add(eax, 5).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("in place", 1, |a, sign| {
+        a.mov(al, byte_ptr(edi - sign)).unwrap();
+        a.add(byte_ptr(edi), al).unwrap();
+    }),
+    ("three columns", 3, |a, sign| {
+        for at in 0..3 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 3 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+    ("four columns", 4, |a, sign| {
+        for at in 0..4 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 4 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+];
+
+/// The same with what a strip cannot add up. These stay exact in any form.
+const NOT_SUMS: [Echoed; 5] = [
+    ("average", 1, |a, sign| {
+        a.movzx(eax, byte_ptr(edi - sign)).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.add(al, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("sum of the last two", 1, |a, sign| {
+        a.mov(al, byte_ptr(edi - sign)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("two columns of two pixels", 2, |a, sign| {
+        for at in 0..2 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 4 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+    ("only some stores", 1, |a, sign| {
+        let mut skip = a.create_label();
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.test(al, 1).unwrap();
+        a.jz(skip).unwrap();
+        a.add(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.set_label(&mut skip).unwrap();
+        a.nop().unwrap();
+    }),
+    ("bytes of a dword", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.add(al, byte_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_through_memory_match_the_interpreter() {
+    let data = vector_data(0x77);
+    for (at, (name, step, body)) in ECHOES.into_iter().chain(NOT_SUMS).enumerate() {
+        let sums = at < ECHOES.len();
+        for sign in [1, -1] {
+            let image = Image::loop_body(|a, head, _| {
+                body(a, sign);
+                a.add(esi, sign * step as i32).unwrap();
+                a.add(edi, sign * step as i32).unwrap();
+                latch(a, head);
+            });
+            let whole = 960 / step;
+            for (count, fuel) in [(whole, 0), (whole + 1, 333), (whole - 5, 77), (3, 0)] {
+                let mut cpu = keyed_state(count);
+                cpu.regs[7] += 64;
+                if sign < 0 {
+                    cpu.regs[6] += (count - 1) * step;
+                    cpu.regs[7] += (count - 1) * step;
+                }
+                let context = format!("{name}, sign {sign} count {count}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                let compiled =
+                    crate::jit_map::collect_vectorized(|| assert!(trial.try_install_at(cpu)));
+                assert!(!sums || !compiled.is_empty(), "{}", trial.context);
+                trial.compare(fuel);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(
+                    !sums || count == 3 || counts[3] > 0,
+                    "{}: {counts:?}",
+                    trial.context
+                );
+            }
+        }
+    }
+}
+
+/// The same with a source of wider elements, whose size comes first.
+const NARROWED: [Echoed; 3] = [
+    ("bytes of words two apart", 2, |a, sign| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes of dwords six apart", 4, |a, sign| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 6 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a second store in between", 4, |a, sign| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi)).unwrap();
+        a.mov(byte_ptr(edi + 8 * sign), al).unwrap();
+        a.mov(byte_ptr(edi + sign), 1).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_through_narrower_memory_match_the_interpreter() {
+    let data = vector_data(0x77);
+    for (name, step, body) in NARROWED {
+        for sign in [1, -1] {
+            let image = Image::loop_body(|a, head, _| {
+                body(a, sign);
+                a.add(esi, sign * step as i32).unwrap();
+                a.add(edi, sign).unwrap();
+                latch(a, head);
+            });
+            let count = 200;
+            let mut cpu = keyed_state(count);
+            cpu.regs[7] += 64;
+            if sign < 0 {
+                cpu.regs[6] += (count - 1) * step;
+                cpu.regs[7] += count - 1;
+            }
+            let context = format!("{name}, sign {sign}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &data).unwrap();
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+            trial.same_state();
+        }
+    }
+}
+
+/// Registers that add multiples of each other and of what a loop only reads.
+const DOTS: [Echoed; 14] = [
+    ("two sums of a byte", 1, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("two sums of sixteen bytes", 16, |a, _| {
+        for at in 0..16 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.add(edx, eax).unwrap();
+            a.add(ebp, edx).unwrap();
+        }
+    }),
+    ("two sums of four bytes", 4, |a, _| {
+        for at in 0..4 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.add(edx, eax).unwrap();
+            a.add(ebp, edx).unwrap();
+        }
+    }),
+    ("two sums of words", 2, |a, _| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("two sums of dwords", 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(ebp, edx).unwrap();
+        a.add(ebp, 9).unwrap();
+    }),
+    ("sum of eight bytes", 8, |a, _| {
+        for at in 0..8 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.add(edx, eax).unwrap();
+        }
+    }),
+    ("difference of eight bytes", 8, |a, _| {
+        for at in 0..8 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.sub(edx, eax).unwrap();
+        }
+    }),
+    ("hash of a byte", 1, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.imul_3(edx, edx, 31).unwrap();
+        a.lea(edx, dword_ptr(edx + eax + 3)).unwrap();
+    }),
+    ("hash of two words", 4, |a, _| {
+        for at in [0, 2] {
+            a.movzx(eax, word_ptr(esi + at)).unwrap();
+            a.imul_3(edx, edx, 0x0101_0193).unwrap();
+            a.sub(edx, eax).unwrap();
+        }
+    }),
+    ("hash of dwords", 4, |a, _| {
+        a.imul_3(edx, edx, 0x0101_0193).unwrap();
+        a.add(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("large weights", 4, |a, _| {
+        for (at, times) in [(0, 0x80), (1, 0x7f), (2, 0), (3, 1)] {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.imul_3(eax, eax, times).unwrap();
+            a.add(edx, eax).unwrap();
+        }
+    }),
+    ("weights too large for a pair", 4, |a, _| {
+        for (at, times) in [(0, 0xff), (1, 0x81), (2, 0xf0), (3, 3)] {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.imul_3(eax, eax, times).unwrap();
+            a.add(edx, eax).unwrap();
+        }
+    }),
+    ("weights past a byte", 4, |a, _| {
+        for (at, times) in [(0, 0x81), (1, 0xff), (2, 0x100), (3, 3)] {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.imul_3(eax, eax, times).unwrap();
+            a.add(edx, eax).unwrap();
+        }
+    }),
+    ("three sums", 1, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.lea(ebp, dword_ptr(ebp + edx * 2)).unwrap();
+        a.sub(ebx, ebp).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_of_products_leave_every_bit_exact() {
+    let mut data = vector_data(0x99);
+    data[64..160].fill(0xff);
+    for (name, step, body) in DOTS {
+        for sign in [1, -1] {
+            let image = Image::loop_body(|a, head, _| {
+                body(a, sign);
+                a.add(esi, sign * step as i32).unwrap();
+                latch(a, head);
+            });
+            let whole = 960 / step;
+            for (count, fuel) in [(whole, 0), (whole + 1, 333), (whole - 5, 77), (3, 0)] {
+                let mut cpu = keyed_state(count);
+                if sign < 0 {
+                    cpu.regs[6] += (count - 1) * step;
+                }
+                let context = format!("{name}, sign {sign} count {count}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, 16 / step as u8);
+                trial.compare(fuel);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(count == 3 || counts[3] > 0, "{}: {counts:?}", trial.context);
+            }
+        }
+    }
+}
+
+/// Sums whose parts do not simply add up. These stay exact in any form.
+const INEXACT: [Keyed; 7] = [
+    ("scaled between rotations", 4, 0, |a, _| {
+        a.rol(edx, 1).unwrap();
+        a.shl(edx, 1).unwrap();
+        a.ror(edx, 1).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edx, 0x4000_0001).unwrap();
+    }),
+    ("only scaled between rotations", 4, 0, |a, _| {
+        a.rol(edx, 1).unwrap();
+        a.imul_3(edx, edx, 3).unwrap();
+        a.ror(edx, 1).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+    ("a bit set between rotations", 1, 0, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.ror(edx, 8).unwrap();
+        a.xor(edx, 1).unwrap();
+        a.rol(edx, 8).unwrap();
+    }),
+    ("an addition between rotations", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(skip).unwrap();
+        a.ror(edx, 16).unwrap();
+        a.add(edx, eax).unwrap();
+        a.rol(edx, 16).unwrap();
+    }),
+    ("both of two byte totals", 4, 0, |a, _| {
+        a.add(dl, 0x71).unwrap();
+        a.add(bl, 0x92).unwrap();
+        a.movzx(eax, dl).unwrap();
+        a.movzx(ebp, bl).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("both of two narrow sums", 4, 0, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.lea(ebp, dword_ptr(eax + 0x71)).unwrap();
+        a.add(eax, 0x92).unwrap();
+        a.and(eax, 0xff).unwrap();
+        a.and(ebp, 0x7f).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("both of a byte and a narrow total", 4, 0, |a, _| {
+        a.add(dl, 0x71).unwrap();
+        a.add(bl, 0x92).unwrap();
+        a.movzx(eax, dl).unwrap();
+        a.movzx(ebp, bl).unwrap();
+        a.and(ebp, 0x7f).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_of_mixed_steps_match_the_interpreter() {
+    for keyed in INEXACT {
+        let data = keyed_data(keyed);
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            for seed in [0x4000_0000, 0xffff_fff0, 0x1234_56ff] {
+                let count = 1000 / keyed.1;
+                let mut cpu = keyed_state(count);
+                cpu.regs[2] = seed;
+                if down {
+                    cpu.regs[6] += (count - 1) * keyed.1;
+                    cpu.regs[7] += (count - 1) * keyed.1;
+                }
+                let context = format!("{}, down {down} seed {seed:x}", keyed.0);
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_plans_stay_small_for_shared_operands() {
+    // Each step asks for its operand under two masks.
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        for bit in 0..26 {
+            a.mov(ebx, eax).unwrap();
+            a.and(ebx, !(1 << bit)).unwrap();
+            a.xor(eax, ebx).unwrap();
+        }
+        a.add(edx, eax).unwrap();
+        a.add(esi, 4).unwrap();
+        latch(a, head);
+    });
+    let cpu = keyed_state(200);
+    let mut trial = Trial::new(&image, &cpu, "shared operands", &[], |m| {
+        m.write(DATA, &vector_data(0x31)).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+}
+
+/// Loops that may stay scalar, but must not batch into something else.
+const HAZARDS: [Keyed; 8] = [
+    ("a read between stores of every pixel", 4, 0, |a, skip| {
+        a.mov(dword_ptr(edi), ebx).unwrap();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(skip).unwrap();
+        a.mov(dword_ptr(edi + 2048), eax).unwrap();
+    }),
+    ("a target read before its store", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(ebp, dword_ptr(edi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dword_ptr(edi + 2048), ebp).unwrap();
+    }),
+    ("a register exchanged many times", 1, 0, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(ebp, eax).unwrap();
+        a.mov(ebx, eax).unwrap();
+        for bit in 0..10 {
+            let mut next = a.create_label();
+            a.cmp(eax, bit * 25 + 3).unwrap();
+            a.jb(next).unwrap();
+            a.mov(ebx, ebp).unwrap();
+            a.mov(ebp, edx).unwrap();
+            a.mov(edx, ebx).unwrap();
+            a.set_label(&mut next).unwrap();
+        }
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a wide register that only a store sets", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.movd(xmm0, dword_ptr(edi)).unwrap();
+        a.pcmpeqb(xmm0, xmm0).unwrap();
+        a.movd(dword_ptr(edi), xmm0).unwrap();
+    }),
+    ("negative word", 2, 0, |a, skip| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.cmp(ax, 0x7123).unwrap();
+        a.js(skip).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("not negative byte", 1, 0, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.sub(al, 0x71).unwrap();
+        a.jns(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a high byte", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dh, al).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a byte or the whole register", 4, 0, |a, skip| {
+        let mut whole = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.cmp(eax, 0x8000_0000u32).unwrap();
+        a.jb(whole).unwrap();
+        a.mov(dl, al).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.jmp(skip).unwrap();
+        a.set_label(&mut whole).unwrap();
+        a.lea(edx, dword_ptr(eax + 9)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_keyed_hazards_match_the_interpreter() {
+    for keyed in HAZARDS {
+        let (name, width, ..) = keyed;
+        let mut data = keyed_data(keyed);
+        let key = data[..32].to_vec();
+        data[968..1000].copy_from_slice(&key);
+        for (down, shift) in [(false, 0), (true, 0), (false, 1), (true, 1), (false, -1)] {
+            for apart in [true, false] {
+                let image = keyed_image(keyed, down);
+                let count = 1000 / width;
+                let mut cpu = keyed_state(count);
+                if !apart {
+                    cpu.regs[7] = (DATA + 64).wrapping_add_signed(shift * width as i32);
+                    cpu.regs[6] = DATA + 64;
+                }
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} apart {apart} shift {shift}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(OUTPUT, &vector_data(77)).unwrap();
+                    m.write(DATA, &data).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                assert_eq!(trial.compare(100_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_conditional_arms_compare_their_own_values() {
+    let image = Image::loop_body(|a, head, _| {
+        let mut joined = a.create_label();
+        a.movq(mm0, qword_ptr(esi)).unwrap();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jz(joined).unwrap();
+        a.mov(eax, 7).unwrap();
+        a.set_label(&mut joined).unwrap();
+        a.mov(edx, 0).unwrap();
+        a.cmp(eax, 7).unwrap();
+        a.cmove(edx, ebx).unwrap();
+        a.movd(mm1, edx).unwrap();
+        a.movq(qword_ptr(edi), mm1).unwrap();
+        a.add(esi, 8).unwrap();
+        a.add(edi, 8).unwrap();
+        latch(a, head);
+    });
+    let mut rng = Rng(5);
+    let data = (0..200)
+        .flat_map(|_| [rng.next() as u32 & 1, rng.next() as u32])
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let cpu = keyed_state(190);
+    let mut trial = Trial::new(&image, &cpu, "joined arms", &[], |m| {
+        m.write(DATA, &data).unwrap();
+    });
+    vector_install(&mut trial, cpu, 2);
+    assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+    trial.same_state();
+}
+
+/// The one lane that sets a register, at each place of two strips.
+// spec: A64-OPT-10
+#[test]
+fn vector_keyed_registers_come_from_the_last_lane_that_sets_them() {
+    const SETS: [Keyed; 6] = [
+        ("dword", 4, 4, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(skip).unwrap();
+            a.lea(edx, dword_ptr(eax + 7)).unwrap();
+        }),
+        ("dword of ones", 4, 4, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.cmp(eax, 0x0100_0000).unwrap();
+            a.jb(skip).unwrap();
+            a.lea(edx, dword_ptr(eax + 7)).unwrap();
+        }),
+        ("word", 2, 8, |a, skip| {
+            a.movzx(eax, word_ptr(esi)).unwrap();
+            a.mov(word_ptr(edi), ax).unwrap();
+            a.cmp(ax, bx).unwrap();
+            a.je(skip).unwrap();
+            a.mov(dx, ax).unwrap();
+        }),
+        ("byte", 1, 16, |a, skip| {
+            a.movzx(eax, byte_ptr(esi)).unwrap();
+            a.mov(byte_ptr(edi), al).unwrap();
+            a.cmp(al, bl).unwrap();
+            a.je(skip).unwrap();
+            a.mov(dl, al).unwrap();
+        }),
+        ("stored word", 2, 8, |a, skip| {
+            a.movzx(eax, word_ptr(esi)).unwrap();
+            a.cmp(ax, bx).unwrap();
+            a.je(skip).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.mov(word_ptr(edi), ax).unwrap();
+        }),
+        ("stored byte", 1, 16, |a, skip| {
+            a.movzx(eax, byte_ptr(esi)).unwrap();
+            a.cmp(al, bl).unwrap();
+            a.je(skip).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.mov(byte_ptr(edi), al).unwrap();
+        }),
+    ];
+    for keyed in SETS {
+        let (name, width, lanes, _) = keyed;
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            let count = 640 / width;
+            for at in 0..2 * u32::from(lanes) {
+                let mut data = 0x00ff_00ffu32.to_le_bytes().repeat(1024);
+                let at = 320 + (at * width) as usize;
+                data[at..at + width as usize]
+                    .copy_from_slice(&0x7654_3210u32.to_le_bytes()[..width as usize]);
+                let mut cpu = keyed_state(count);
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} at {at}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, lanes);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(counts[3] > 0, "{}: {counts:?}", trial.context);
+            }
+        }
+    }
+}
+
+/// Each step uses the last value twice. A walk of every path would not end.
+// spec: A64-OPT-10
+#[test]
+fn vector_recognition_visits_shared_values_once() {
+    let loops: [Keyed; 2] = [
+        ("sums of one value", 4, 0, |a, _| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            for _ in 0..48 {
+                a.lea(eax, dword_ptr(eax + eax * 2)).unwrap();
+                a.and(eax, ebx).unwrap();
+            }
+            a.mov(dword_ptr(edi), eax).unwrap();
+        }),
+        ("conditional exchanges", 4, 0, |a, _| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            for bit in 0..24 {
+                let mut next = a.create_label();
+                a.test(eax, 1 << bit).unwrap();
+                a.jz(next).unwrap();
+                a.mov(ebp, ebx).unwrap();
+                a.mov(ebx, edx).unwrap();
+                a.mov(edx, ebp).unwrap();
+                a.set_label(&mut next).unwrap();
+            }
+            a.mov(dword_ptr(edi), ebx).unwrap();
+        }),
+    ];
+    for keyed in loops {
+        let image = keyed_image(keyed, false);
+        let cpu = keyed_state(100);
+        let mut trial = Trial::new(&image, &cpu, keyed.0, &[], |m| {
+            m.write(DATA, &vector_data(9)).unwrap();
+        });
+        trial.try_install_at(cpu);
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
+    let declined: [Keyed; 10] = [
+        ("a read of what one of two stores wrote", 4, 0, |a, skip| {
+            let mut other = a.create_label();
+            let mut read = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(other).unwrap();
+            a.cmp(eax, 0x8000_0000u32).unwrap();
+            a.jb(read).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.set_label(&mut read).unwrap();
+            a.mov(edx, dword_ptr(edi)).unwrap();
+            a.jmp(skip).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.mov(dword_ptr(edi), ebx).unwrap();
+        }),
+        ("two stores on one path", 4, 0, |a, skip| {
+            let mut second = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(second).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.set_label(&mut second).unwrap();
+            a.cmp(eax, 0x8000_0000u32).unwrap();
+            a.jb(skip).unwrap();
+            a.mov(dword_ptr(edi), ebx).unwrap();
+        }),
+        ("a store that every path overwrites", 4, 0, |a, _| {
+            let mut over = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(over).unwrap();
+            a.mov(dword_ptr(edi), ebx).unwrap();
+            a.set_label(&mut over).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+        }),
+        ("a hash of some pixels", 4, 0, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(skip).unwrap();
+            a.imul_3(edx, edx, 31).unwrap();
+            a.add(edx, eax).unwrap();
+        }),
+        ("a hash that adds some pixels", 4, 0, |a, _| {
+            let mut other = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(other).unwrap();
+            a.add(edx, eax).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.imul_3(edx, edx, 31).unwrap();
+        }),
+        ("a sum that turns", 4, 0, |a, _| {
+            a.add(edx, dword_ptr(esi)).unwrap();
+            a.rol(edx, 1).unwrap();
+        }),
+        ("a sum under exclusive or", 4, 0, |a, _| {
+            a.add(edx, dword_ptr(esi)).unwrap();
+            a.xor(edx, dword_ptr(esi + 4)).unwrap();
+        }),
+        ("a sum of its own value", 4, 0, |a, _| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.and(eax, edx).unwrap();
+            a.add(edx, eax).unwrap();
+        }),
+        ("a sum that starts over", 4, 0, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.add(edx, eax).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(skip).unwrap();
+            a.xor(edx, edx).unwrap();
+        }),
+        ("one cell for every pixel", 4, 0, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(skip).unwrap();
+            a.mov(dword_ptr(ebp), eax).unwrap();
+        }),
+    ];
+    for keyed in declined {
+        let image = keyed_image(keyed, false);
+        let mut cpu = keyed_state(200);
+        cpu.regs[5] = RESULTS;
+        let mut trial = Trial::new(&image, &cpu, keyed.0, &[], |m| {
+            m.write(DATA, &keyed_data(keyed)).unwrap();
+        });
+        let compiled = crate::jit_map::collect_vectorized(|| assert!(trial.try_install_at(cpu)));
+        assert!(compiled.is_empty(), "{}: {compiled:?}", trial.context);
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+/// A pixel that skips may lie in a page the loop cannot write.
+// spec: A64-OPT-10, A64-MEM-5
+#[test]
+fn vector_keyed_copies_take_only_the_faults_of_their_stores() {
+    let boundary = SPECIAL + HOST_PAGE as u32;
+    for keyed in KEYED.into_iter().filter(|keyed| keyed.0.ends_with("key")) {
+        let (name, width, ..) = keyed;
+        let image = keyed_image(keyed, false);
+        let count = 640 / width;
+        for ahead in [0, 16, 256, 600] {
+            for stores in [false, true] {
+                let mut data = keyed_data(keyed);
+                // Past the boundary only the key, up to a last pixel.
+                for pixel in data[ahead as usize..640].chunks_exact_mut(width as usize) {
+                    pixel.copy_from_slice(&0x00ff_00ffu32.to_le_bytes()[..width as usize]);
+                }
+                if stores {
+                    data[639] ^= 0x55;
+                }
+                let mut cpu = keyed_state(count);
+                cpu.regs[7] = boundary - ahead;
+                let context = format!("{name}, {ahead} bytes ahead, stores {stores}");
+                let extra = [(SPECIAL, HOST_PAGE)];
+                let mut trial = Trial::new(&image, &cpu, context, &extra, |m| {
+                    m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                    m.protect(boundary, HOST_PAGE, READ).unwrap();
+                    m.write(DATA, &data).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+                assert_eq!(outcome, trial.reference.run(trial.stop, 30_000).unwrap());
+                assert_eq!(matches!(outcome, RunOutcome::WriteFault { .. }), stores);
+                trial.same_state();
+                assert_eq!(trial.live.state.fuel, trial.reference.state.fuel);
+                trial.same_position_and_memory(0, true);
+            }
+        }
+    }
+}
+
 // spec: A64-OPT-10
 #[test]
 fn vector_signed_bound_in_a_frame_cell() {
@@ -4458,6 +6030,7 @@ fn vector_signed_bound_in_a_frame_cell() {
 fn vector_declines_a_loop_carried_reduction() {
     let image = Image::loop_body(|a, head, _| {
         a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.rol(ebx, 5).unwrap();
         a.add(ebx, eax).unwrap();
         a.mov(byte_ptr(edi), bl).unwrap();
         a.inc(esi).unwrap();
@@ -6233,5 +7806,851 @@ fn cortex_fpsr_mask_validation_lowers_and_matches_interpreter() {
             assert_eq!(native5.diagnostics.resident_cold_exits, 0);
             assert!(native5.diagnostics.fp.fpsr_reads > 0);
         });
+    }
+}
+
+/// Loops with frame cells and other accesses that move by constants.
+type Framed = (&'static str, fn(&mut CodeAssembler, CodeLabel));
+const FRAMED: [Framed; 8] = [
+    ("counter in the frame", |a, head| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("sum in the frame", |a, head| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("pointers in the frame", |a, head| {
+        a.mov(eax, dword_ptr(esp + 16)).unwrap();
+        a.mov(edx, dword_ptr(eax)).unwrap();
+        a.add(eax, 4).unwrap();
+        a.mov(dword_ptr(esp + 16), eax).unwrap();
+        a.mov(eax, dword_ptr(esp + 20)).unwrap();
+        a.not(edx).unwrap();
+        a.mov(dword_ptr(eax), edx).unwrap();
+        a.add(eax, 4).unwrap();
+        a.mov(dword_ptr(esp + 20), eax).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("an index that runs down", |a, head| {
+        a.mov(ecx, dword_ptr(esp + 8)).unwrap();
+        a.mov(eax, dword_ptr(esi + ecx * 4 - 4)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4 - 4), eax).unwrap();
+        a.dec(ecx).unwrap();
+        a.mov(dword_ptr(esp + 8), ecx).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("bytes of a cell", |a, head| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(byte_ptr(esp + 13), al).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.inc(esi).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("rows of four", |a, head| {
+        let mut column = a.create_label();
+        a.mov(ecx, 4).unwrap();
+        a.set_label(&mut column).unwrap();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(column).unwrap();
+        a.add(edi, 3).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("a fixed address read each time", |a, head| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 16), eax).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("two ways to store", |a, head| {
+        let mut other = a.create_label();
+        let mut next = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, 1).unwrap();
+        a.jz(other).unwrap();
+        a.inc(dword_ptr(esp + 12)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut other).unwrap();
+        a.add(dword_ptr(esp + 16), eax).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+];
+
+fn framed_memory(m: &mut Memory, count: u32, [from, to]: [u32; 2]) {
+    m.write(DATA, &vector_data(0x4f)).unwrap();
+    for (offset, value) in [(8, count), (12, 0x0102_0304), (16, from), (20, to)] {
+        m.write(FRAME + offset, &value.to_le_bytes()).unwrap();
+    }
+}
+
+// spec: A64-OPT-3
+#[test]
+fn deferred_frame_writes_are_exact_at_every_stop() {
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let count = 200;
+        let cpu = initial(count);
+        let mut trial = Trial::new(&image, &cpu, name, &[], |m| {
+            framed_memory(m, count, [DATA, OUTPUT]);
+        });
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert!(native.slice_guards(image.head)[0], "{name}");
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-3, A64-OPT-6
+#[test]
+fn deferred_frame_writes_reach_memory_at_a_fault() {
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for before in [1, 6, 40, 41] {
+            let count = 200;
+            let mut cpu = initial(count);
+            let boundary = SPECIAL + HOST_PAGE as u32;
+            let to = boundary - 4 * before;
+            cpu.regs[7] = to;
+            if name == "an index that runs down" {
+                continue;
+            }
+            let extra = [(SPECIAL, HOST_PAGE)];
+            let context = format!("{name}, {before} before");
+            let mut trial = Trial::new(&image, &cpu, context, &extra, |m| {
+                m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                m.protect(boundary, HOST_PAGE, READ).unwrap();
+                framed_memory(m, count, [DATA, to]);
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+            assert_eq!(outcome, trial.reference.run(trial.stop, 30_000).unwrap());
+            assert!(
+                matches!(outcome, RunOutcome::WriteFault { .. }),
+                "{}",
+                trial.context
+            );
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-3
+#[test]
+fn accesses_that_meet_the_frame_keep_its_writes_in_order() {
+    // Either pointer starts in the frame or runs into it.
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for distance in [-900i32, -256, -64, -8, 0, 8, 12, 16, 24, 64] {
+            for written in [false, true] {
+                let count = 24;
+                let mut cpu = initial(count);
+                let near = FRAME.wrapping_add_signed(distance);
+                let at = if written {
+                    [DATA, near]
+                } else {
+                    [near, OUTPUT]
+                };
+                [cpu.regs[6], cpu.regs[7]] = at;
+                let context = format!("{name}, {distance} from the frame, written {written}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    framed_memory(m, count, at);
+                });
+                if !trial.try_install_at(cpu) {
+                    continue;
+                }
+                for fuel in [9, 50, 3_000] {
+                    trial.compare(fuel);
+                    trial.same_state();
+                }
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-3, A64-CTL-7
+#[test]
+fn an_array_in_the_frame_reaches_a_cell_after_a_slice() {
+    // One slice cannot bring EDI down to the cell at ESP + 12. The next can.
+    const TOP: u32 = 0x5ff0;
+    let image = Image::loop_body(|a, head, _| {
+        let mut fill = a.create_label();
+        a.lea(edi, dword_ptr(esp + TOP)).unwrap();
+        a.mov(ecx, ebx).unwrap();
+        a.set_label(&mut fill).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.dec(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(fill).unwrap();
+        a.add(dword_ptr(esp + 12), 5).unwrap();
+        a.dec(edx).unwrap();
+        a.jne(head).unwrap();
+    });
+    let mut cpu = initial(1);
+    cpu.regs[0] = 0x5a;
+    cpu.regs[2] = 2;
+    cpu.regs[3] = TOP - 9;
+    let extra = [(STACK + HOST_PAGE as u32, HOST_PAGE)];
+    let mut trial = Trial::new(&image, &cpu, "array in the frame", &extra, |m| {
+        m.map(STACK + HOST_PAGE as u32, HOST_PAGE, READ | WRITE)
+            .unwrap();
+        framed_memory(m, 1, [DATA, OUTPUT]);
+    });
+    assert!(trial.try_install_at(cpu));
+    assert_eq!(trial.compare(400_000).0, RunOutcome::ReachedStop);
+    trial.same_state();
+}
+
+/// Loops that read an object through ESI, and some another through EBX, each
+/// time around although they store through EDI.
+const REREAD: [Framed; 6] = [
+    ("a bound read after the store", |a, head| {
+        a.mov(dword_ptr(edi + ecx * 4), eax).unwrap();
+        a.add(eax, 3).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a term read before the store", |a, head| {
+        a.mov(edx, dword_ptr(esi + 4)).unwrap();
+        a.add(edx, ecx).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4), edx).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("two objects", |a, head| {
+        a.mov(edx, dword_ptr(esi + 4)).unwrap();
+        a.xor(edx, dword_ptr(ebx + 12)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edi, 4).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a store to another field", |a, head| {
+        a.add(eax, dword_ptr(esi + 4)).unwrap();
+        a.mov(dword_ptr(esi + 12), eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(edi).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a store on one path", |a, head| {
+        let mut skip = a.create_label();
+        a.test(ecx, 1).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4), eax).unwrap();
+        a.set_label(&mut skip).unwrap();
+        a.add(eax, dword_ptr(esi + 4)).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("stores that run down", |a, head| {
+        a.mov(dl, byte_ptr(esi + 4)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+        a.dec(edi).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+];
+
+/// The registers of a loop in `REREAD`, whose object is at `object`.
+fn reread(object: u32, to: u32) -> CpuState {
+    let mut cpu = initial(0);
+    cpu.regs[0] = 0x0102_0304;
+    cpu.regs[1] = 0;
+    cpu.regs[3] = DATA + 0x40;
+    cpu.regs[6] = object;
+    cpu.regs[7] = to;
+    cpu
+}
+
+fn reread_memory(m: &mut Memory, object: u32, count: u32) {
+    m.write(DATA, &vector_data(0x35)).unwrap();
+    for (offset, value) in [(4, 0x1020_3041), (8, count), (12, 7)] {
+        m.write(object + offset, &u32::to_le_bytes(value)).unwrap();
+    }
+}
+
+// spec: A64-OPT-5
+#[test]
+fn loads_that_stores_miss_leave_the_loop() {
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        // The object lies past what one slice can store.
+        let (object, to) = (STACK + 0x40, DATA + 0x1000);
+        let cpu = reread(object, to);
+        let mut trial = Trial::new(&image, &cpu, name, &[], |m| {
+            reread_memory(m, object, 300);
+        });
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert!(native.slice_guards(image.head)[1], "{name}");
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-5
+#[test]
+fn loads_that_a_store_reaches_see_what_it_writes() {
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let object = DATA + 0x800;
+        for distance in [-400i32, -64, -9, -4, 0, 4, 5, 8, 11, 12, 16, 100] {
+            let cpu = reread(object, object.wrapping_add_signed(distance));
+            let context = format!("{name}, stores from {distance}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                reread_memory(m, object, 120);
+            });
+            if !trial.try_install_at(cpu) {
+                continue;
+            }
+            for fuel in [9, 50, 700] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-5, A64-OPT-6
+#[test]
+fn a_load_that_left_the_loop_keeps_faults_in_order() {
+    // The store faults on a protected page, or the object is not there.
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for missing in [false, true] {
+            let present = STACK + 0x40;
+            let object = if missing { SPECIAL + 0x40 } else { present };
+            let to = OUTPUT + HOST_PAGE as u32 - 0x1000 - 32;
+            let cpu = reread(object, to);
+            let context = format!("{name}, object missing: {missing}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                reread_memory(m, present, 300);
+            });
+            if !trial.try_install_at(cpu) {
+                continue;
+            }
+            let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+            assert_eq!(
+                outcome,
+                trial.reference.run(trial.stop, 30_000).unwrap(),
+                "{}",
+                trial.context
+            );
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-3, A64-CTL-7
+#[test]
+fn a_guarded_form_checks_again_before_its_next_slice() {
+    let single: Framed = ("one loop", |a, head| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 12), 0x5a5a_1235u32).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    });
+    let nested: Framed = ("rows", |a, head| {
+        let mut column = a.create_label();
+        a.mov(esi, dword_ptr(esp + 16)).unwrap();
+        a.mov(edi, dword_ptr(esp + 20)).unwrap();
+        a.mov(ecx, 40).unwrap();
+        a.set_label(&mut column).unwrap();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 12), 0x5a5a_1235u32).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(column).unwrap();
+        a.inc(dword_ptr(esp + 16)).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    });
+    for ((name, body), count) in [(single, 0x3f00), (nested, 700)] {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let mut cpu = initial(count);
+        cpu.regs[7] = SPECIAL;
+        let extra = [(SPECIAL, HOST_PAGE)];
+        let mut trial = Trial::new(&image, &cpu, name, &extra, |m| {
+            m.map(SPECIAL, HOST_PAGE, READ | WRITE).unwrap();
+            framed_memory(m, count, [DATA, SPECIAL]);
+        });
+        trial.live.native.as_mut().unwrap().count_resident_entries = true;
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert!(native.slice_guards(image.head)[0], "{name}");
+        // Whole slices, and fuel that ends within one.
+        for fuel in [70_000, 1_000, 40_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(400_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+/// One instruction each that a loop runs on what it loads.
+type Single = (&'static str, fn(&mut CodeAssembler));
+const SINGLES: [Single; 64] = [
+    ("ror m32, imm", |a| a.ror(dword_ptr(ebx + 4), 3).unwrap()),
+    ("rol m32, cl", |a| a.rol(dword_ptr(ebx + 4), cl).unwrap()),
+    ("shl m32, imm", |a| a.shl(dword_ptr(ebx + 4), 1).unwrap()),
+    ("sar m32, cl", |a| a.sar(dword_ptr(ebx + 4), cl).unwrap()),
+    ("shr m16, imm", |a| a.shr(word_ptr(ebx + 4), 3).unwrap()),
+    ("sar m8, cl", |a| a.sar(byte_ptr(ebx + 5), cl).unwrap()),
+    ("shl m8, imm", |a| a.shl(byte_ptr(ebx + 5), 7).unwrap()),
+    ("shr r8, cl", |a| a.shr(ah, cl).unwrap()),
+    ("shl r16, cl", |a| a.shl(ax, cl).unwrap()),
+    ("sar r16, cl", |a| a.sar(dx, cl).unwrap()),
+    ("xchg r32", |a| a.xchg(eax, edx).unwrap()),
+    ("xchg r16", |a| a.xchg(ax, dx).unwrap()),
+    ("xchg r8", |a| a.xchg(al, ah).unwrap()),
+    ("cbw", |a| a.cbw().unwrap()),
+    ("cwd", |a| a.cwd().unwrap()),
+    ("neg r8", |a| a.neg(ah).unwrap()),
+    ("neg r16", |a| a.neg(dx).unwrap()),
+    ("neg m32", |a| a.neg(dword_ptr(ebx + 4)).unwrap()),
+    ("neg m8", |a| a.neg(byte_ptr(ebx + 6)).unwrap()),
+    ("not r8", |a| a.not(al).unwrap()),
+    ("not m16", |a| a.not(word_ptr(ebx + 4)).unwrap()),
+    ("shrd", |a| a.shrd(eax, edx, 16).unwrap()),
+    ("shld m32", |a| a.shld(dword_ptr(ebx + 4), eax, 5).unwrap()),
+    ("mul r8", |a| a.mul(dl).unwrap()),
+    ("imul m8", |a| a.imul(byte_ptr(ebx + 6)).unwrap()),
+    ("mul r16", |a| a.mul(dx).unwrap()),
+    ("imul m16", |a| a.imul(word_ptr(ebx + 6)).unwrap()),
+    ("imul r16, r16", |a| a.imul_2(ax, dx).unwrap()),
+    ("imul r16, m16, imm", |a| {
+        a.imul_3(dx, word_ptr(ebx + 4), -77).unwrap()
+    }),
+    ("rcl r32, 1", |a| a.rcl(eax, 1).unwrap()),
+    ("rcr r32, 1", |a| a.rcr(eax, 1).unwrap()),
+    ("rcl r32, imm", |a| a.rcl(edx, 5).unwrap()),
+    ("rcr r32, imm", |a| a.rcr(edx, 31).unwrap()),
+    ("rcr m32, 1", |a| a.rcr(dword_ptr(ebx + 4), 1).unwrap()),
+    ("rol r8, 1", |a| a.rol(al, 1).unwrap()),
+    ("ror r8, cl", |a| a.ror(ah, cl).unwrap()),
+    ("rol m16, cl", |a| a.rol(word_ptr(ebx + 4), cl).unwrap()),
+    ("ror r16, 8", |a| a.ror(dx, 8).unwrap()),
+    ("bsf r32", |a| a.bsf(edx, eax).unwrap()),
+    ("bsr m32", |a| a.bsr(edx, dword_ptr(ebx + 4)).unwrap()),
+    ("bsf r16", |a| a.bsf(dx, ax).unwrap()),
+    ("bsr r16", |a| a.bsr(ax, dx).unwrap()),
+    ("bsf of zero", |a| {
+        a.and(eax, 0x40).unwrap();
+        a.bsf(edx, eax).unwrap();
+    }),
+    ("bt r32, r32", |a| a.bt(eax, edx).unwrap()),
+    ("bts r32, r32", |a| a.bts(eax, edx).unwrap()),
+    ("btr r16, imm", |a| a.btr(ax, 9).unwrap()),
+    ("btc m32, imm", |a| a.btc(dword_ptr(ebx + 4), 17).unwrap()),
+    ("xadd r32", |a| a.xadd(eax, edx).unwrap()),
+    ("xadd m32", |a| a.xadd(dword_ptr(ebx + 4), edx).unwrap()),
+    ("xadd r8", |a| a.xadd(ah, al).unwrap()),
+    ("xadd itself", |a| a.xadd(edx, edx).unwrap()),
+    ("cmpxchg r32", |a| a.cmpxchg(edx, ebx).unwrap()),
+    ("cmpxchg m32", |a| {
+        a.cmpxchg(dword_ptr(ebx + 4), edx).unwrap()
+    }),
+    ("cmpxchg equal", |a| {
+        a.mov(eax, dword_ptr(ebx + 4)).unwrap();
+        a.cmpxchg(dword_ptr(ebx + 4), edx).unwrap();
+    }),
+    ("cmpxchg m8", |a| a.cmpxchg(byte_ptr(ebx + 4), dl).unwrap()),
+    ("cmpxchg eax", |a| a.cmpxchg(eax, edx).unwrap()),
+    ("clc", |a| a.clc().unwrap()),
+    ("stc", |a| a.stc().unwrap()),
+    ("cmc", |a| a.cmc().unwrap()),
+    ("lea r16", |a| {
+        a.lea(dx, dword_ptr(eax + edx * 2 + 5)).unwrap()
+    }),
+    ("div r8", |a| {
+        a.and(eax, 0x7ff).unwrap();
+        a.or(edx, 0x81).unwrap();
+        a.div(dl).unwrap();
+    }),
+    ("idiv r8", |a| {
+        a.movsx(eax, al).unwrap();
+        a.or(edx, 0x41).unwrap();
+        a.and(edx, 0x7f).unwrap();
+        a.idiv(dl).unwrap();
+    }),
+    ("div m16", |a| {
+        a.mov(edx, 3).unwrap();
+        a.or(word_ptr(ebx + 4), 0x4001).unwrap();
+        a.div(word_ptr(ebx + 4)).unwrap();
+    }),
+    ("idiv r16", |a| {
+        a.mov(ebp, 0x1235).unwrap();
+        a.cwd().unwrap();
+        a.idiv(bp).unwrap();
+    }),
+];
+
+// spec: A64-OPT-9
+#[test]
+fn loops_run_rarer_integer_instructions() {
+    for (name, single) in SINGLES {
+        // Whether something reads the flags before others replace them.
+        for read in [false, true] {
+            let image = Image::loop_body(|a, head, _| {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.lea(edx, dword_ptr(eax + eax * 2 + 0x1357)).unwrap();
+                a.add(eax, dword_ptr(ebx + 4)).unwrap();
+                single(a);
+                if read {
+                    a.setc(byte_ptr(edi + 9)).unwrap();
+                    a.sets(byte_ptr(edi + 10)).unwrap();
+                    a.setp(byte_ptr(edi + 11)).unwrap();
+                    a.seto(byte_ptr(edi + 12)).unwrap();
+                }
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.mov(dword_ptr(edi + 4), edx).unwrap();
+                a.add(esi, 4).unwrap();
+                a.dec(ecx).unwrap();
+                a.jne(head).unwrap();
+            });
+            let mut cpu = initial(90);
+            cpu.regs[3] = DATA + 0x800;
+            let context = format!("{name}, flags read: {read}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &vector_data(0x91)).unwrap();
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_path_around_an_instruction_keeps_the_loop() {
+    // `daa` runs in Tier-1 code only.
+    let around = |every: bool| {
+        Image::loop_body(move |a, head, _| {
+            let mut skip = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.test(eax, 0x1f).unwrap();
+            if !every {
+                a.jne(skip).unwrap();
+            }
+            a.daa().unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 4).unwrap();
+            a.dec(ecx).unwrap();
+            a.jne(head).unwrap();
+        })
+    };
+    for every in [false, true] {
+        let image = around(every);
+        let cpu = initial(200);
+        let mut trial = Trial::new(&image, &cpu, format!("every: {every}"), &[], |m| {
+            m.write(DATA, &vector_data(0x6b)).unwrap();
+        });
+        assert_eq!(trial.try_install_at(cpu), !every, "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}
+
+/// How the loop below gets to one of its two paths.
+#[derive(Clone, Copy, Debug)]
+enum Through {
+    Memory,
+    Register,
+    Switch,
+}
+
+// spec: A64-OPT-8, A64-OPT-9
+#[test]
+fn loops_check_where_an_indirect_transfer_goes() {
+    const OBJECTS: u32 = DATA + 0x1000;
+    const TABLE: u32 = DATA + 0x1800;
+    const MARKS: [u32; 2] = [0x1357_9bdf, 0x2468_ace0];
+    for through in [Through::Memory, Through::Register, Through::Switch] {
+        let image = Image::loop_body(|a, head, stop| {
+            let mut join = a.create_label();
+            let returns = !matches!(through, Through::Switch);
+            a.mov(ebx, dword_ptr(esi)).unwrap();
+            a.mov(eax, dword_ptr(ebx)).unwrap();
+            match through {
+                Through::Memory => a.call(dword_ptr(eax * 4 + TABLE)).unwrap(),
+                Through::Register => {
+                    a.lea(eax, dword_ptr(eax * 4 + TABLE)).unwrap();
+                    a.mov(eax, dword_ptr(eax)).unwrap();
+                    a.cmp(ecx, 7).unwrap();
+                    a.call(eax).unwrap();
+                }
+                Through::Switch => a.jmp(dword_ptr(eax * 4 + TABLE)).unwrap(),
+            }
+            a.set_label(&mut join).unwrap();
+            a.setb(byte_ptr(edi + 4)).unwrap();
+            a.mov(dword_ptr(edi), edx).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 8).unwrap();
+            latch(a, head);
+            a.jmp(stop).unwrap();
+            for (i, mark) in MARKS.into_iter().enumerate() {
+                a.mov(edx, mark).unwrap();
+                if i == 0 {
+                    a.add(edx, dword_ptr(ebx + 4)).unwrap();
+                } else {
+                    a.xor(edx, dword_ptr(ebx + 4)).unwrap();
+                }
+                if returns {
+                    a.ret().unwrap();
+                } else {
+                    a.jmp(join).unwrap();
+                }
+            }
+        });
+        let paths = MARKS.map(|mark| {
+            let bytes = mark.to_le_bytes();
+            let at = image.code.windows(4).position(|w| w == bytes).unwrap();
+            CODE + at as u32 - 1
+        });
+        type Order = (&'static str, fn(u32) -> u32);
+        let orders: [Order; 3] = [
+            ("one way", |_| 0),
+            ("a change", |i| u32::from(i >= 40)),
+            ("by turns", |i| u32::from(i % 3 == 1)),
+        ];
+        for (order, path) in orders {
+            let mut cpu = initial(90);
+            cpu.regs[6] = DATA;
+            cpu.regs[7] = DATA + 0x2000;
+            let context = format!("{through:?}, {order}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                for i in 0..90 {
+                    let object = OBJECTS + path(i) * 8;
+                    m.write(DATA + i * 4, &object.to_le_bytes()).unwrap();
+                }
+                for i in 0..2 {
+                    m.write(OBJECTS + i * 8, &i.to_le_bytes()).unwrap();
+                    m.write(OBJECTS + i * 8 + 4, &(0x7000_0001 + i).to_le_bytes())
+                        .unwrap();
+                    m.write(TABLE + i * 4, &paths[i as usize].to_le_bytes())
+                        .unwrap();
+                }
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+            // A loop that keeps changing its way is given up in the end.
+            let native = trial.live.native.as_ref().unwrap();
+            let arrivals = native.resident_arrivals(image.head);
+            assert!(order != "one way" || arrivals.unwrap() > 0);
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn loops_check_returns_they_cannot_prove() {
+    // The callee moves the stack where its layout cannot be followed, and
+    // sometimes returns past an instruction.
+    let image = Image::loop_body(|a, head, stop| {
+        let mut callee = a.create_label();
+        let mut plain = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.call(callee).unwrap();
+        a.inc(edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+        a.jmp(stop).unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.mov(ebx, esp).unwrap();
+        a.sub(esp, dword_ptr(ebp)).unwrap();
+        a.push(eax).unwrap();
+        a.imul_3(eax, dword_ptr(esp), 5).unwrap();
+        a.mov(esp, ebx).unwrap();
+        a.test(eax, 0x1f).unwrap();
+        a.jne(plain).unwrap();
+        a.inc(dword_ptr(esp)).unwrap();
+        a.set_label(&mut plain).unwrap();
+        a.ret().unwrap();
+    });
+    for (often, step) in [(false, 0x20), (true, 1)] {
+        let mut cpu = initial(90);
+        cpu.regs[5] = DATA + 0x800;
+        let context = format!("returns elsewhere: {often}");
+        let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+            for i in 0..90u32 {
+                m.write(DATA + i * 4, &(i * step + 1).to_le_bytes())
+                    .unwrap();
+            }
+            m.write(DATA + 0x800, &0x20u32.to_le_bytes()).unwrap();
+        });
+        assert!(trial.try_install_at(cpu), "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_loop_may_have_the_return_of_its_function_on_its_way() {
+    let image = Image::loop_body(|a, head, _| {
+        let mut next = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.lea(eax, dword_ptr(eax + eax * 4 + 3)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(next).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut next).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.jmp(head).unwrap();
+    });
+    let cpu = initial(200);
+    let mut trial = Trial::new(&image, &cpu, "a return on the way", &[], |m| {
+        m.write(DATA, &vector_data(0x4d)).unwrap();
+        m.write(FRAME, &image.stop.to_le_bytes()).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+        trial.compare(fuel);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-9
+#[test]
+fn loops_run_locked_operations_on_ordinary_memory() {
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(edx, 1).unwrap();
+        a.xchg(dword_ptr(ebx), edx).unwrap();
+        a.lock().add(dword_ptr(ebx + 4), eax).unwrap();
+        a.lock().inc(dword_ptr(ebx + 8)).unwrap();
+        a.lock().xadd(dword_ptr(ebx + 12), eax).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.mov(eax, dword_ptr(ebx + 16)).unwrap();
+        a.lock().cmpxchg(dword_ptr(ebx + 16), edx).unwrap();
+        a.setne(byte_ptr(ebx + 20)).unwrap();
+        a.lock().bts(dword_ptr(ebx + 24), 5).unwrap();
+        a.mov(dword_ptr(ebx), 0).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(head).unwrap();
+    });
+    // Across words, the ordinary path runs them.
+    for (at, aligned) in [(0x800, true), (0x802, false)] {
+        let mut cpu = initial(90);
+        cpu.regs[3] = DATA + at;
+        let context = format!("aligned: {aligned}");
+        let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+            m.write(DATA, &vector_data(0x35)).unwrap();
+        });
+        assert!(trial.try_install_at(cpu), "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_loop_may_go_around_by_several_branches() {
+    // The way that never branches returns, twice, before any way back.
+    let image = Image::loop_body(|a, head, _| {
+        let mut more = a.create_label();
+        let mut odd = a.create_label();
+        let mut last = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(more).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut more).unwrap();
+        a.test(al, 1).unwrap();
+        a.jne(odd).unwrap();
+        a.cmp(eax, 0x1234_5678).unwrap();
+        a.jne(last).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut odd).unwrap();
+        a.imul_3(eax, eax, 7).unwrap();
+        a.set_label(&mut last).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.jmp(head).unwrap();
+    });
+    let cpu = initial(200);
+    let mut trial = Trial::new(&image, &cpu, "several branches", &[], |m| {
+        m.write(DATA, &vector_data(0x4d)).unwrap();
+        m.write(FRAME, &image.stop.to_le_bytes()).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+        trial.compare(fuel);
+        trial.same_state();
     }
 }

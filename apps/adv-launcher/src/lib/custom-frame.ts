@@ -16,6 +16,7 @@ export interface CustomFrame {
 
 export const ASPECT_PRESETS: { label: string; aspect: number }[] = [
   { label: "4:3", aspect: 1333 },
+  { label: "3:2", aspect: 1500 },
   { label: "16:10", aspect: 1600 },
   { label: "16:9", aspect: 1778 },
 ];

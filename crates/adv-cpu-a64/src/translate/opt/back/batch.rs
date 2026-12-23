@@ -10,12 +10,17 @@ use crate::translate::front::tags::ConditionCode as Cc;
 use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
-use crate::encode::{Shift, VMem, and, orr, vldr_reg, vstr_reg, vumov};
-use loops::vector::ClassPath;
+use crate::encode::{
+    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, eor, fmov_from_v, fmov_to_v, orr, rbit, rorv,
+    shiftv, uaddlv, ubfx, vext, vins_general, vldr_reg, vlogic, vshrn, vstr_reg, vumov,
+};
+use loops::vector::Work;
+
+/// An instruction on two registers, the second shifted.
+type Combine = fn(crate::encode::Size, Reg, Reg, Reg, Shift, u32) -> u32;
 
 pub(super) struct ClassPrice {
-    pub first: ClassPath,
-    pub second: ClassPath,
+    pub work: Work,
     pub words: u32,
 }
 
@@ -64,22 +69,12 @@ impl BatchEmitter<'_, '_> {
         self.emitter.vr(value, scratch)
     }
 
-    pub fn adjust_charge(&mut self, count: Reg, extra: i32) {
-        self.emitter.imm(U, i64::from(extra) as u64);
-        self.asm()
-            .emit_all(&[mul(X, U, count, U), add(X, X5, X5, U, Lsl, 0)]);
-    }
-
     pub fn count_class(&mut self, class: u8) {
         self.emitter.count(self.head, Counter::Class(class));
     }
 
-    pub fn price_class(&mut self, first: ClassPath, second: ClassPath, words: u32) {
-        self.emitter.class_prices.push(ClassPrice {
-            first,
-            second,
-            words,
-        });
+    pub fn price_class(&mut self, work: Work, words: u32) {
+        self.emitter.class_prices.push(ClassPrice { work, words });
     }
 
     pub fn publish(&mut self, value: Value, lane: u32, ty: Type, from: VReg) {
@@ -118,19 +113,170 @@ impl BatchEmitter<'_, '_> {
     }
 
     pub fn debit(&mut self, cost: i32) {
-        self.emitter.imm(T, cost.unsigned_abs() as u64);
-        self.asm().emit(if cost >= 0 {
-            add(X, X5, X5, T, Lsl, 0)
+        let size = cost.unsigned_abs();
+        if size == 0 {
+            return;
+        }
+        if size < 4096 {
+            let op = if cost < 0 { sub_imm } else { add_imm };
+            self.asm().emit(op(X, X5, X5, size, false));
+            return;
+        }
+        self.emitter.imm(T, u64::from(size));
+        let op = if cost < 0 { sub } else { add };
+        self.asm().emit(op(X, X5, X5, T, Lsl, 0));
+    }
+
+    /// Puts the low `bits` of a lane of `1 << log2` bytes in a register.
+    pub fn retain(&mut self, value: Value, bits: u32, (from, log2, lane): (VReg, u32, u32)) {
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        if bits == 32 {
+            self.asm().emit(vumov(log2, out, from, lane));
         } else {
-            sub(X, X5, X5, T, Lsl, 0)
-        });
+            self.emitter.gp_at(loc, out);
+            self.asm()
+                .emit_all(&[vumov(log2, U, from, lane), bfi(W, out, U, 0, bits)]);
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
+    }
+
+    /// Puts the low `bits` of the last lane that a mask selects in a
+    /// register. Lanes run down in memory if `backwards`.
+    pub fn retain_last(
+        &mut self,
+        value: Value,
+        bits: u32,
+        (from, mask, ones): (VReg, VReg, bool),
+        (log2, backwards): (u32, bool),
+    ) {
+        let (at, low, narrow) = (X0, X1, VReg::new(28));
+        let next = self.asm().label();
+        self.asm()
+            .emit_all(&[vshrn(Arr::B8, narrow, mask, 4), fmov_from_v(X, at, narrow)]);
+        if !ones {
+            self.asm().emit(mvn(X, at, at));
+        }
+        self.asm().cbz(X, false, at, next);
+        // Four bits for each byte: the lane starts at twice their position.
+        if backwards {
+            self.asm()
+                .emit_all(&[rbit(X, at, at), clz(X, at, at), lsl_imm(X, at, at, 1)]);
+        } else {
+            self.asm().emit_all(&[
+                clz(X, at, at),
+                movz(W, low, 128 - (8 << log2), 0),
+                sub(X, at, low, at, Lsl, 1),
+            ]);
+        }
+        self.asm().emit_all(&[
+            fmov_from_v(X, low, from),
+            vumov(3, U, from, 1),
+            cmp_imm(X, at, 64, false),
+            csel(X, low, U, low, Cond::Hs),
+            shiftv(X, Shift::Lsr, low, low, at),
+        ]);
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        if bits == 32 {
+            self.asm().emit(ubfx(W, out, low, 0, 8 << log2));
+        } else {
+            self.emitter.gp_at(loc, out);
+            self.asm().emit(bfi(W, out, low, 0, bits));
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
+        self.asm().bind(next);
+    }
+
+    /// Multiplies the low `bits` of a register by a constant.
+    pub fn scale(&mut self, value: Value, bits: u32, by: u32) {
+        self.emitter.imm(U, u64::from(by));
+        self.combine(value, bits, |size, rd, rn, rm, _, _| mul(size, rd, rn, rm));
+    }
+
+    pub fn add_constant(&mut self, value: Value, n: u32) {
+        self.emitter.imm(U, u64::from(n));
+        self.combine(value, 32, add);
+    }
+
+    /// Adds another register this many times.
+    pub fn add_multiple(&mut self, value: Value, other: Value, times: u32) {
+        let loc = self.emitter.locations[other.0 as usize];
+        let from = self.emitter.gp_at(loc, U);
+        if times.is_power_of_two() {
+            let shift = times.trailing_zeros();
+            self.asm().emit(lsl_imm(W, U, from, shift));
+        } else {
+            self.emitter.imm(X0, u64::from(times));
+            self.asm().emit(mul(W, U, from, X0));
+        }
+        self.combine(value, 32, add);
+    }
+
+    pub fn vector_constant(&mut self, dst: VReg, all: u128) {
+        self.emitter.imm(U, all as u64);
+        self.asm().emit(fmov_to_v(X, dst, U));
+        self.emitter.imm(U, (all >> 64) as u64);
+        self.asm().emit(vins_general(3, dst, 1, U));
+    }
+
+    /// Rotates a register to the right.
+    pub fn rotate(&mut self, value: Value, by: u32) {
+        self.emitter.imm(U, u64::from(by));
+        self.combine(value, 32, |size, rd, rn, rm, _, _| rorv(size, rd, rn, rm));
+    }
+
+    /// Adds the sum of all lanes to the low `bits` of a register, or
+    /// subtracts it.
+    pub fn reduce_sum(&mut self, value: Value, bits: u32, from: VReg, arr: Arr, negated: bool) {
+        let sum = VReg::new(28);
+        self.asm()
+            .emit_all(&[uaddlv(arr, sum, from), fmov_from_v(W, U, sum)]);
+        self.combine(value, bits, if negated { sub } else { add });
+    }
+
+    /// Combines all lanes with the low `bits` of a register by exclusive or.
+    pub fn reduce_xor(&mut self, value: Value, bits: u32, from: VReg, arr: Arr) {
+        let half = VReg::new(28);
+        self.asm().emit_all(&[
+            vext(half, from, from, 8),
+            vlogic(Logic::Eor, false, half, half, from),
+            fmov_from_v(X, U, half),
+        ]);
+        let mut width = 64;
+        while width > arr.bits() {
+            width /= 2;
+            self.asm().emit(eor(X, U, U, U, Shift::Lsr, width));
+        }
+        if width < bits {
+            self.asm().emit(ubfx(W, U, U, 0, width));
+        }
+        self.combine(value, bits, eor);
+    }
+
+    /// Replaces the low `bits` of a register by `op` of them and `U`.
+    fn combine(&mut self, value: Value, bits: u32, op: Combine) {
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        self.emitter.gp_at(loc, out);
+        if bits == 32 {
+            self.asm().emit(op(W, out, out, U, Shift::Lsl, 0));
+        } else {
+            self.asm()
+                .emit_all(&[op(W, U, out, U, Shift::Lsl, 0), bfi(W, out, U, 0, bits)]);
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
     }
 
     pub fn address(&mut self, addr: Address) -> Reg {
+        self.address_in(T, addr);
+        T
+    }
+
+    pub fn address_in(&mut self, dst: Reg, addr: Address) {
         let at = self.guest_address(addr);
         let view = self.emitter.data_view();
-        self.asm().emit(add_ext(X, T, view, at, Extend::Uxtw, 0));
-        T
+        self.asm().emit(add_ext(X, dst, view, at, Extend::Uxtw, 0));
     }
 
     /// Moves one register to or from `addr`.

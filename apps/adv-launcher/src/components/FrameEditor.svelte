@@ -23,10 +23,11 @@
     zoom: number;
     naturalAspect: number | null;
     onchange: (aspect: number, zoom: number) => void;
+    onfill: () => void;
     ondone: () => void;
   }
 
-  let { layout, aspect, zoom, naturalAspect, onchange, ondone }: Props = $props();
+  let { layout, aspect, zoom, naturalAspect, onchange, onfill, ondone }: Props = $props();
 
   const android = $derived(device.platform === "android");
   const area = $derived(contentArea(layout));
@@ -52,10 +53,6 @@
   const currentZoom = $derived(drag ? draftZoom : zoom);
   const rect = $derived(customRect(area, currentAspect, currentZoom));
   const arrangement = $derived(arrange({ ...layout, game: rect }, android));
-
-  const fullAspect = $derived(
-    area.height > 0 ? clampAspect((area.width / area.height) * 1000) : 1778,
-  );
 
   function flushEmit(nextAspect: number, nextZoom: number, immediate: boolean) {
     if (throttleTimer !== undefined) {
@@ -151,13 +148,11 @@
     flushEmit(finalAspect, finalZoom, true);
   }
 
-  // A preset can match the original or full-screen ratio. Highlight just
-  // the last matching choice, including when two choices have the same size.
+  // Highlight only one preset when two choices have the same size.
   let lastPreset = $state("");
   const selectedPreset = $derived.by(() => {
     const matches: string[] = [];
     if (currentZoom === 1000 && naturalAspect !== null && Math.abs(currentAspect - naturalAspect) <= 12) matches.push("natural");
-    if (currentZoom === 1000 && Math.abs(currentAspect - fullAspect) <= 12) matches.push("full");
     for (const p of ASPECT_PRESETS) {
       if (Math.abs(currentAspect - p.aspect) <= 12) matches.push(p.label);
     }
@@ -226,8 +221,7 @@
         <button type="button" class="pill" class:on={selectedPreset === p.label} aria-pressed={selectedPreset === p.label}
           onclick={() => applyPreset(p.label, p.aspect, currentZoom)}>{p.label}</button>
       {/each}
-      <button type="button" class="pill" class:on={selectedPreset === "full"} aria-pressed={selectedPreset === "full"}
-        onclick={() => applyPreset("full", fullAspect, 1000)}>{t("满屏")}</button>
+      <button type="button" class="pill" onclick={onfill}>{t("满屏")}</button>
     </div>
     <button type="button" class="done" onclick={ondone}>{t("完成")}</button>
   </div>

@@ -20,6 +20,8 @@ import { library } from "./library.svelte";
 import { prefs, savePrefs, type Accent, type Filter, type Prefs } from "./prefs.svelte";
 import { filterOverride, gameFilter, setGameFilter } from "./upscaling.svelte";
 import type { Game } from "./types";
+import { resolveScale } from "./playback";
+import { device } from "./device.svelte";
 
 // State shared by the desktop and phone settings screens.
 
@@ -102,7 +104,7 @@ export class GameForm {
 
   /** Global values the per-game settings fall back to. */
   readonly global = $derived<GameValues>({
-    scale: prefs.scale,
+    scale: resolveScale(prefs.scale, device.touch, device.phone),
     filter: prefs.filter,
     ff: prefs.fastForward,
     ...GAME_DEFAULTS,
@@ -239,6 +241,7 @@ export class GameForm {
 
   overridden(key: OverrideKey): boolean {
     if (key === "filter") return filterOverride(this.game.id) !== undefined;
+    if (key === "scale") return this.setup.overrides.scale !== undefined;
     return this.value(key) !== this.global[key];
   }
 
@@ -247,7 +250,7 @@ export class GameForm {
       setGameFilter(this.game.id, v as Filter);
       return;
     }
-    if (v === this.global[key]) delete this.setup.overrides[key];
+    if (key !== "scale" && v === this.global[key]) delete this.setup.overrides[key];
     else this.setup.overrides[key] = v;
   }
 
@@ -259,6 +262,8 @@ export class GameForm {
     if (key === "scale") {
       delete this.setup.overrides.customAspect;
       delete this.setup.overrides.customZoom;
+      delete this.setup.overrides.scale;
+      return;
     }
     this.pick(key, this.global[key]);
   }

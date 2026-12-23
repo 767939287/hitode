@@ -489,6 +489,87 @@ fn failed_attachment_keeps_the_ledger_uncommitted_and_reports_the_submitted_read
         q.wait(failure.token, std::time::Duration::from_secs(20))
             .unwrap()
     );
+    #[cfg(target_os = "android")]
+    {
+        // The shell suspends an Android surface after SurfaceLost. A static
+        // guest must not need to produce another frame to show its first one.
+        display.suspend();
+        display
+            .rebuild(Box::new(HeadlessCompositor::new(caps())), &mut q)
+            .unwrap();
+        assert_eq!(display.recorder().latest().unwrap().frame.serial, 1);
+    }
+}
+
+// spec: AND-APP-10, HOST-VIEW-11
+#[cfg(target_os = "android")]
+#[test]
+fn surface_loss_with_a_pending_damage_overlay_restores_the_frame() {
+    struct LoseSecond(HeadlessCompositor);
+    impl Compositor for LoseSecond {
+        fn caps(&self) -> CompositorCaps {
+            self.0.caps()
+        }
+        fn detach(&mut self) -> Option<adv_gpu::queue::Fence> {
+            self.0.detach()
+        }
+        fn present(
+            &mut self,
+            layers: &Layers,
+            damage: &Tiles,
+            images: &mut [AcquiredImage],
+            serial: u64,
+            at: std::time::Instant,
+        ) -> std::result::Result<(), crate::compositor::Error> {
+            if serial == 2 {
+                assert!(
+                    images
+                        .iter()
+                        .any(|a| a.layer == LayerId::Host(HostLayer::Damage))
+                );
+                return Err(crate::compositor::Error::SurfaceLost);
+            }
+            self.0.present(layers, damage, images, serial, at)
+        }
+        fn drain(&mut self, presented: &mut Vec<Presented>, released: &mut Vec<Released>) {
+            self.0.drain(presented, released);
+        }
+    }
+
+    let (d, mut q) = Device::open(&queue::DeviceOptions::default()).unwrap();
+    let mut display = Display::new(
+        d.clone(),
+        Box::new(LoseSecond(HeadlessCompositor::new(caps()))),
+        settings(),
+    )
+    .unwrap();
+    let image = private(&d, &mut q);
+    display.present(&mut q, frame(1, &image, all())).unwrap();
+    display.service(&mut q).unwrap();
+    display
+        .settings(
+            &mut q,
+            Settings {
+                damage_overlay: true,
+                ..settings()
+            },
+        )
+        .unwrap();
+    let failure = display
+        .present(&mut q, frame(2, &image, all()))
+        .unwrap_err();
+    assert!(matches!(
+        failure.error,
+        super::display::Error::Compositor(crate::compositor::Error::SurfaceLost)
+    ));
+    display.suspend();
+    display
+        .rebuild(Box::new(HeadlessCompositor::new(caps())), &mut q)
+        .unwrap();
+    display.service(&mut q).unwrap();
+    let latest = display.recorder().latest().unwrap();
+    assert_eq!(latest.frame.serial, 2);
+    assert!(latest.plan.layers.host.contains(&HostLayer::Damage));
 }
 
 type ImageHistory = Arc<Mutex<Vec<Vec<(LayerId, u64)>>>>;
