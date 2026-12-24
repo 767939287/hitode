@@ -41,7 +41,14 @@ cargo-ndk, the `aarch64-linux-android` Rust target and `ANDROID_NDK_HOME`.
 The executable is `target/aarch64-linux-android/debug/adv-run` by default.
 This build skips FFmpeg, the APK and launcher assets. In an adb shell use
 `--headless` with device paths for `--wine`, the executable and a writable
-per-run `--data-dir`. Windowed Android sessions use the launcher.
+per-run `--data-dir`.
+
+`python tools/dev.py build screen` builds the same runner as a library, with
+the small APK that gives it a window and a frame rate display. It also needs
+the Android SDK and JDK 21. It skips FFmpeg, Tauri, the frontend and Gradle.
+The build creates an Android debug signing key if one is missing. Run it
+with `up --runner`, described in
+[Development sessions](investigation.md#development-sessions).
 
 ## Wine media distribution
 
@@ -95,6 +102,21 @@ bank and mixer. The authored `tests/probe/midi.c` and `tests/probe/dmusic.c` in
 `ADV_WINE_DIST` set.
 
 ## Tests
+
+`python3 tools/check.py --affected` compares the working tree with the merge
+base of HEAD and `origin/master` (or `--base REF`). It includes untracked files.
+Use `--dry-run` to inspect the plan. A source change selects its Cargo package
+and downstream packages. A change under `tests/`, `examples/` or `benches/`
+selects its own package. Add `-p PACKAGE` for consumers of shared files and
+other dependencies outside Cargo's graph. You can repeat this option.
+
+The command runs repository checks, Python tests in changed tool directories
+and the launcher frontend checks when the launcher changes. For selected
+crates it checks default builds where CI does, runs strict Clippy and executes
+unit and integration tests. GPU tests require a backend. On Apple silicon,
+Wine suites need `ADV_WINE_DIST` or the pinned installation in `target/wine`.
+The command checks the current host. Other platforms and the full workspace
+remain covered by CI.
 
 ```sh
 cargo nextest run -p <crate>
@@ -241,6 +263,8 @@ Run `python3 tools/gpu_test.py host` for the Metal or Vulkan conformance suites.
 Run `python3 tools/gpu_test.py android --suite adv-dx:adv_dx generated_fixed_shader_matches_cpu_pixels_and_damage`
 for the fixed-function shader comparison on the selected Android device. Set
 `ANDROID_NDK_HOME` to the NDK and use `ANDROID_SERIAL` when selecting among devices.
+The tool copies the package's `tests/fixtures` to the device and names the copy in
+`ADV_TEST_FIXTURES` for tests that read fixture files.
 
 ## macOS release package
 
@@ -270,8 +294,12 @@ For development on Windows x64 or Apple silicon, install the launcher
 dependencies above, Rust with the Android target, cargo-ndk and the SDK,
 NDK and JDK listed below. Put the SDK platform tools on PATH. On Windows,
 set `LIBCLANG_PATH` to the LLVM bin directory containing `libclang.dll` and
-`FFMPEG_DIR` to the extracted `android-ffmpeg` artifact from the corresponding
-Android release workflow run. It contains `include/`, `lib/` and `build.json`.
+`FFMPEG_DIR` to an Android FFmpeg prefix with `include/`, `lib/` and `build.json`:
+the extracted `android-ffmpeg` artifact of a release workflow run, while GitHub
+keeps one, or the `target/android-ffmpeg/*/install` folder that
+`python3 tools/macos/build.py --android` builds on Linux. WSL works: run it from
+a copy of `tools/macos` with the Linux NDK in `ANDROID_NDK_HOME` and its
+`toolchains/llvm/prebuilt/linux-x86_64/bin` on PATH, and copy the prefix out.
 On macOS, leave `FFMPEG_DIR` unset to build the pinned Android libraries locally.
 These commands use the same Wine input as local packaging.
 
@@ -291,8 +319,10 @@ Cargo's dev optimization level to 2 unless
 `CARGO_PROFILE_DEV_OPT_LEVEL` is already set. Svelte and CSS edits go through
 Vite. Native edits require a rebuild and restart.
 
-To install the development APK and start a debug session, run
-`python tools/dev.py use android --app` then `python tools/dev.py up --binary <debug-apk>`.
+To build the development APK, install it and play a game on the device's
+screen, run `python tools/dev.py use android --exe <path on the device>` then
+`python tools/dev.py up`. Add `--binary <debug-apk>` to skip the build, or use
+`--app` to only open the launcher. See [Development sessions](investigation.md#development-sessions).
 For a manual launch without the session tools, use the development package:
 
 ```sh
