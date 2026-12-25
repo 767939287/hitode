@@ -2,16 +2,11 @@ import { SYSTEM_DEFAULTS, TUNING_DEFAULTS, changed, resolveSystem, resolveTuning
 import { loadGameSetup, GAME_DEFAULTS } from "./fake-settings";
 import { fontReplacements } from "./font-setup";
 import { resolveGameAudio } from "./game-audio";
-import { debugging, prefs, type Scale } from "./prefs.svelte";
-import { device } from "./device.svelte";
-
-export function resolveScale(scale: Scale, touch: boolean, phone: boolean): Exclude<Scale, "auto"> {
-  return scale === "auto" ? (touch && !phone ? "fill" : "fit") : scale;
-}
+import { debugging, prefs } from "./prefs.svelte";
 
 export function playback(gameId: string, exe?: string) {
   const setup = loadGameSetup(gameId, 932);
-  const values = { scale: resolveScale(prefs.scale, device.touch, device.phone), ff: prefs.fastForward, ...GAME_DEFAULTS, ...setup.overrides };
+  const values = { scale: prefs.scale, ff: prefs.fastForward, ...GAME_DEFAULTS, ...setup.overrides };
   const audio = resolveGameAudio(setup, { volume: prefs.volume, muted: prefs.muted });
   const fontFamilies = fontReplacements(values, setup.fontMap);
   const tuning = changed(resolveTuning(prefs.tuning, setup.tuning), TUNING_DEFAULTS);

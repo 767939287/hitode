@@ -98,13 +98,10 @@ pub const CUSTOM_ZOOM_MAX: u16 = 1000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Placement {
     #[default]
+    #[serde(alias = "Fill")]
     Fit,
     Integer,
     Stretch,
-    /// Fill the view with the game's own aspect ratio, cropping the overflow
-    /// (Winlator's Fill). `rectangle` returns the scaled content rectangle as
-    /// seen from the view, so it may extend past the view on either axis.
-    Fill,
     /// Arbitrary centered frame: target `aspect` (`w / h * 1000`, clamped to
     /// `500..=3000`) and `zoom` (`500..=1000` thousandths of the fitted size).
     Custom {
@@ -120,15 +117,6 @@ impl Placement {
         }
         match self {
             Self::Stretch => [0., 0., cw, ch],
-            Self::Fill => {
-                if canvas.0 == 0 || canvas.1 == 0 {
-                    return [0., 0., 0., 0.];
-                }
-                let scale = (cw / f64::from(canvas.0)).max(ch / f64::from(canvas.1));
-                let w = f64::from(canvas.0) * scale;
-                let h = f64::from(canvas.1) * scale;
-                [((cw - w) / 2.).floor(), ((ch - h) / 2.).floor(), w, h]
-            }
             Self::Fit | Self::Integer => {
                 let scale = (cw / f64::from(canvas.0)).min(ch / f64::from(canvas.1));
                 let scale = if self == Self::Integer && scale >= 1. {
@@ -361,32 +349,10 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Destination of the full guest canvas, including pixels outside a Fill crop.
-    pub(crate) fn input_rectangle(&self, canvas: (u32, u32)) -> [f64; 4] {
-        let Layer {
-            source,
-            crop,
-            dst,
-            rotation,
-            ..
-        } = self.layers.base;
-        let target = match source {
-            Source::Pool(pool) => self.targets.iter().find(|target| target.pool == pool),
-            _ => None,
-        };
-        let size = target.map_or(canvas, |target| target.size);
-        let [x, y, w, h] = [dst.x, dst.y, dst.w, dst.h].map(f64::from);
-        if rotation != Rotation::None || crop == whole(size) || crop.w == 0 || crop.h == 0 {
-            return [x, y, w, h];
-        }
-        let sx = w / f64::from(crop.w);
-        let sy = h / f64::from(crop.h);
-        [
-            x - f64::from(crop.x) * sx,
-            y - f64::from(crop.y) * sy,
-            f64::from(size.0) * sx,
-            f64::from(size.1) * sy,
-        ]
+    /// Destination of the full guest canvas.
+    pub(crate) fn input_rectangle(&self) -> [f64; 4] {
+        let dst = self.layers.base.dst;
+        [dst.x, dst.y, dst.w, dst.h].map(f64::from)
     }
 }
 
@@ -611,63 +577,6 @@ fn viewport(canvas: (u32, u32), view: (u32, u32), placement: Placement) -> Rect 
         h: h as u32,
     }
 }
-/// The centered part of `canvas` with `view`'s aspect ratio, for Fill.
-fn fill_source(canvas: (u32, u32), view: (u32, u32)) -> Rect {
-    if canvas.0 == 0 || canvas.1 == 0 || view.0 == 0 || view.1 == 0 {
-        return whole(canvas);
-    }
-    let (cw, ch) = (u64::from(canvas.0), u64::from(canvas.1));
-    let (vw, vh) = (u64::from(view.0), u64::from(view.1));
-    if cw * vh <= ch * vw {
-        // The view is wider: keep the width and crop the top and bottom.
-        let h = ((cw * vh + vw / 2) / vw).clamp(1, ch) as u32;
-        Rect {
-            x: 0,
-            y: canvas.1.saturating_sub(h) / 2,
-            w: canvas.0,
-            h,
-        }
-    } else {
-        // The view is taller: keep the height and crop the left and right.
-        let w = ((ch * vw + vh / 2) / vh).clamp(1, cw) as u32;
-        Rect {
-            x: canvas.0.saturating_sub(w) / 2,
-            y: 0,
-            w,
-            h: canvas.1,
-        }
-    }
-}
-/// A rect inside `content`, mapped to its matching rect in `destination`.
-/// Edges round outward so adjacent rects never leave a gap.
-fn map_content(r: Rect, content: Rect, destination: Rect) -> Rect {
-    let (cw, ch) = (u64::from(content.w.max(1)), u64::from(content.h.max(1)));
-    let (dw, dh) = (u64::from(destination.w), u64::from(destination.h));
-    let x0 = u64::from(r.x.saturating_sub(content.x));
-    let y0 = u64::from(r.y.saturating_sub(content.y));
-    let left = (x0 * dw / cw) as u32;
-    let right = ((x0 + u64::from(r.w)) * dw).div_ceil(cw) as u32;
-    let top = (y0 * dh / ch) as u32;
-    let bottom = ((y0 + u64::from(r.h)) * dh).div_ceil(ch) as u32;
-    Rect {
-        x: destination.x + left,
-        y: destination.y + top,
-        w: right.saturating_sub(left),
-        h: bottom.saturating_sub(top),
-    }
-}
-fn cropped_video_uv(video: &VideoGeometry, clipped: Rect) -> Option<[f32; 4]> {
-    let [u, v, w, h] = video.source_uv?;
-    let (width, height) = (video.rect.w as f32, video.rect.h as f32);
-    let x = (clipped.x - video.rect.x) as f32 / width;
-    let y = (clipped.y - video.rect.y) as f32 / height;
-    Some([
-        u + x * w,
-        v + y * h,
-        clipped.w as f32 / width * w,
-        clipped.h as f32 / height * h,
-    ])
-}
 
 fn whole_texel_crop(source: (u32, u32), uv: Option<[f32; 4]>) -> bool {
     uv.is_none_or(|[x, y, w, h]| {
@@ -751,7 +660,6 @@ fn windows(
     frame: &FrameInfo,
     settings: &Settings,
     panel: (u32, u32),
-    content: Rect,
     destination: Rect,
 ) -> SmallVec<[(u32, Layer); 2]> {
     let fits = frame
@@ -761,10 +669,9 @@ fn windows(
         .min()
         .unwrap_or(1);
     let scale = (settings.scale.round() as u32).min(fits).max(1);
-    let center = |at: i32, size: u32, c: u32, cs: u32, d: u32, ds: u32| {
+    let center = |at: i32, size: u32, canvas: u32, d: u32, ds: u32| {
         f64::from(d)
-            + (f64::from(at) + f64::from(size) / 2. - f64::from(c)) * f64::from(ds)
-                / f64::from(cs.max(1))
+            + (f64::from(at) + f64::from(size) / 2.) * f64::from(ds) / f64::from(canvas.max(1))
     };
     let place = |center: f64, size: u32, panel: u32| {
         ((center - f64::from(size) / 2.).round().max(0.) as u32).min(panel.saturating_sub(size))
@@ -777,16 +684,14 @@ fn windows(
             let x = center(
                 w.at.0,
                 w.size.0,
-                content.x,
-                content.w,
+                frame.canvas.0,
                 destination.x,
                 destination.w,
             );
             let y = center(
                 w.at.1,
                 w.size.1,
-                content.y,
-                content.h,
+                frame.canvas.1,
                 destination.y,
                 destination.h,
             );
@@ -824,63 +729,19 @@ pub fn plan(
     pools: &PoolState,
 ) -> Plan {
     let rotation = settings.rotation;
-    // Fill crops at the layers; it needs a compositor that can scale, and the
-    // shared hosts only present unrotated frames today.
-    let placement =
-        if settings.placement == Placement::Fill && (rotation != Rotation::None || !caps.scales) {
-            Placement::Fit
-        } else {
-            settings.placement
-        };
-    let fill = placement == Placement::Fill;
     let canvas = frame.canvas;
     let panel = swapped(settings.view, rotation);
-    let (content, destination, viewport_size, dst) = if fill {
-        let content = fill_source(canvas, panel);
-        // One uniform scale keeps the prescaled output's aspect ratio equal
-        // to the canvas's; per-axis rounding must never stretch Fill.
-        let scale = (f64::from(panel.0) / f64::from(canvas.0))
-            .max(f64::from(panel.1) / f64::from(canvas.1));
-        let size = (
-            (f64::from(canvas.0) * scale).round().max(1.) as u32,
-            (f64::from(canvas.1) * scale).round().max(1.) as u32,
-        );
-        let destination = whole(panel);
-        let dst = rotate(destination, panel, rotation);
-        (content, destination, size, dst)
-    } else {
-        let viewport = viewport(canvas, panel, placement);
-        (
-            whole(canvas),
-            viewport,
-            (viewport.w, viewport.h),
-            rotate(viewport, panel, rotation),
-        )
-    };
+    let destination = viewport(canvas, panel, settings.placement);
+    let viewport_size = (destination.w, destination.h);
+    let dst = rotate(destination, panel, rotation);
     let integer = viewport_size.0 >= canvas.0
         && viewport_size.1 >= canvas.1
         && viewport_size.0.is_multiple_of(canvas.0)
         && viewport_size.1.is_multiple_of(canvas.1);
-    let prescale = if fill {
-        // Prescaling is an integer nearest step; it must use one factor for
-        // both axes, or two nearby integer boundaries stretch the picture.
-        let factor = (viewport_size.0 / canvas.0)
-            .min(viewport_size.1 / canvas.1)
-            .max(1);
-        // One-to-two-times magnification would otherwise go straight to the
-        // compositor's bilinear filter, which blends across every source pixel.
-        let factor = if factor == 1 && (panel.0 > canvas.0 || panel.1 > canvas.1) {
-            2
-        } else {
-            factor
-        };
-        (factor, factor)
-    } else {
-        (
-            (viewport_size.0 / canvas.0).max(1),
-            (viewport_size.1 / canvas.1).max(1),
-        )
-    };
+    let prescale = (
+        (viewport_size.0 / canvas.0).max(1),
+        (viewport_size.1 / canvas.1).max(1),
+    );
     // Native-size, downscaled and 720p+ video frames bypass super-resolution (HOST-VIEW-7).
     let canvas_upscale = settings.upscaler != Upscaler::Off
         && viewport_size.0 > canvas.0
@@ -909,22 +770,11 @@ pub fn plan(
         && (caps.rotates || settings.rotation == Rotation::None)
         && caps.yuv_layers
         && (caps.fractional_crops
-            || frame.video.iter().all(|v| {
-                let uv = if fill {
-                    intersection(v.rect, content).and_then(|r| cropped_video_uv(v, r))
-                } else {
-                    v.source_uv
-                };
-                whole_texel_crop(v.source, uv)
-            }))
+            || frame
+                .video
+                .iter()
+                .all(|v| whole_texel_crop(v.source, v.source_uv)))
         && (caps.solid_color_layers || frame.video.iter().all(|v| v.background.is_none()))
-        // Both platform compositors order a video border by its picture layer.
-        // A visible border without its picture must be drawn into the canvas.
-        && (!fill
-            || frame.video.iter().all(|v| {
-                intersection(v.rect, content).is_some()
-                    || v.background.is_none_or(|(r, _)| intersection(r, content).is_none())
-            }))
         && frame.video.iter().all(|v| {
             frame
                 .cursor_regions
@@ -940,9 +790,6 @@ pub fn plan(
     if compose_video {
         for video in frame.video.iter().filter(|v| v.changed) {
             damage.add(video.rect.into());
-            if fill && let Some((background, _)) = video.background {
-                damage.add(background.into());
-            }
         }
     }
     let size = tile_size(caps);
@@ -956,72 +803,20 @@ pub fn plan(
             base: Layer {
                 source_uv: None,
                 source: Source::Base,
-                crop: if fill { content } else { whole(canvas) },
+                crop: whole(canvas),
                 dst,
                 rotation: settings.rotation,
                 nearest: integer,
                 damage: damage.clone(),
             },
             video: SmallVec::new(),
-            windows: windows(frame, settings, panel, content, destination),
+            windows: windows(frame, settings, panel, destination),
             host: SmallVec::new(),
             background: settings.background,
         },
     };
     if separate_video {
         for video in &frame.video {
-            if fill {
-                if let Some((r, c)) = video.background
-                    && let Some(clipped) = intersection(r, content)
-                {
-                    let r = map_content(clipped, content, destination);
-                    result.layers.solids.push((
-                        video.id,
-                        rotate(r, panel, rotation),
-                        [
-                            c[2] as f32 / 255.,
-                            c[1] as f32 / 255.,
-                            c[0] as f32 / 255.,
-                            1.,
-                        ],
-                    ));
-                }
-                let Some(clipped) = intersection(video.rect, content) else {
-                    continue;
-                };
-                let video_dst = map_content(clipped, content, destination);
-                let source_uv = cropped_video_uv(video, clipped);
-                let crop = if source_uv.is_some() {
-                    whole(video.source)
-                } else {
-                    map(
-                        Rect {
-                            x: clipped.x - video.rect.x,
-                            y: clipped.y - video.rect.y,
-                            ..clipped
-                        },
-                        (video.rect.w, video.rect.h),
-                        video.source,
-                    )
-                };
-                result.layers.video.push((
-                    video.id,
-                    Layer {
-                        source_uv,
-                        source: Source::Video(video.id),
-                        crop,
-                        dst: rotate(video_dst, panel, rotation),
-                        rotation,
-                        nearest: false,
-                        damage: if video.changed {
-                            Region::whole(video.source)
-                        } else {
-                            Region::empty(video.source)
-                        },
-                    },
-                ));
-                continue;
-            }
             if let Some((r, c)) = video.background {
                 let mut r = map(r, canvas, viewport_size);
                 r.x += destination.x;
@@ -1150,11 +945,7 @@ pub fn plan(
             tiles: tile,
         });
         result.layers.base.source = Source::Pool(OUTPUT);
-        result.layers.base.crop = if fill {
-            map(content, canvas, target.size)
-        } else {
-            whole(target.size)
-        };
+        result.layers.base.crop = whole(target.size);
         result.layers.base.rotation = if caps.rotates {
             settings.rotation
         } else {

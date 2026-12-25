@@ -3,12 +3,11 @@ import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type 
 import type { GuestSystem, Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
 import { snapCollageScale } from "./collage";
+import { normalizeGlobalScale, type Scale } from "./scaling";
 
 export type Theme = "system" | "light" | "dark";
 export type Accent = "blue" | "sky" | "teal" | "green" | "amber" | "pink" | "violet" | "graphite";
 export type Language = "auto" | "zh" | "ja" | "en";
-/** How the game frame fills the window; per-game settings may also stretch. */
-export type Scale = "auto" | "fit" | "int" | "fill";
 export type Filter = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
 /** Whether the fast-forward key works while held or toggles. */
 export type FastForward = "hold" | "toggle";
@@ -89,7 +88,7 @@ const defaults: Prefs = {
   cardText: "center",
   dimOfflineCards: true,
   language: "auto",
-  scale: "auto",
+  scale: "fit",
   filter: "off",
   fastForward: "hold",
   pauseInBackground: true,
@@ -131,7 +130,7 @@ function load(): Prefs {
         saved.cardText = saved.showCardTitles === false ? "hidden" : defaults.cardText;
       }
       delete saved.showCardTitles;
-      const values = { ...defaults, ...saved };
+      const values = { ...defaults, ...saved, scale: normalizeGlobalScale(saved.scale) };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
       if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;

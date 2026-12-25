@@ -204,19 +204,14 @@ A name whose directory exists as written MUST resolve by looking up its last com
 **Rule**: Attribute queries by name MUST repeat their last result until invalidated, which opening and closing alone MUST NOT do. Name mutations, flushes, mappings and information changes MUST end the revision, while regular file writes MUST invalidate matching file identities. Unrelated cached probes MAY survive a regular file write, and a probe overtaken by any invalidation MUST NOT be kept.
 **Verification**: Test
 
-Caches hold at most 16384 names per process. File-identity invalidations apply
-across the process family. Host changes made outside the process family may stay
-unseen until the revision ends.
+Caches hold at most 16384 names per process. File-identity invalidations apply across the process family. Host changes made outside the process family may stay unseen until the revision ends.
 
 ### WINE-SYS-15 Directory listings for absent names
 
 **Rule**: Path lookups MUST remember known directories, and list a directory once after 32 absent-name lookups. An ASCII name without `~` that matches no listed name MUST then resolve as missing without a host lookup. Server name changes, NT mutations of a directory and links the runtime changes in the prefix MUST end what is remembered.
 **Verification**: Test
 
-Listed names include every name the host may fold to an ASCII one. Directories
-over 65536 names, or unreadable ones, keep host lookups. File writes and
-metadata changes leave listings intact. Lookups remember a drive by its link, so
-relinking the game drive for the next session ends them.
+Listed names include every name the host may fold to an ASCII one. Directories over 65536 names, or unreadable ones, keep host lookups. File writes and metadata changes leave listings intact. Lookups remember a drive by its link, so relinking the game drive for the next session ends them.
 
 ### WINE-SYS-16 Heap blocks shrink in place
 
@@ -231,6 +226,11 @@ relinking the game drive for the next session ends them.
 **Verification**: Test
 
 > Note: Localization launchers write a module name into the game process without its terminator and load it with `LdrLoadDll`.
+
+### WINE-SYS-18 Static imports in double-byte code pages
+
+**Rule**: The loader MUST search for the byte-widened static import first. After a miss, it MUST retry a different losslessly decoded basename for double-byte ANSI code pages. A failed retry MUST preserve the original error, and single-byte code pages are outside the scope of this retry.
+**Verification**: Test
 
 ### NT-SOCK-1 Wine socket I/O
 
@@ -308,7 +308,7 @@ The token integrity query returns Wine's fixed high mandatory label.
 
 ### NT-PROC-2 Process and thread operations
 
-**Rule**: Process enumeration, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
+**Rule**: Process enumeration, session queries, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
 **Verification**: Test
 
 When importing extended x86 context registers, reserved x87 control-word bits
@@ -406,7 +406,7 @@ The host owns text services under WINE-UNIX-6.
 Native text drawing MUST accumulate clipped damage into the DIB driver's tracked bounds.
 **Verification**: Test
 
-Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows.
+Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows. The host raises caption and menu heights to what their fonts need, from the metrics it keeps. Wine creates and measures three fonts for each query of one.
 
 ### WINE-UNIX-7 DirectWrite glyph bitmaps
 
@@ -572,7 +572,7 @@ Exclusive-mode DirectDraw frames retain non-shared base ownership and display mo
 ### WINE-IN-1 Presented window coordinates
 
 **Rule**: A host point on a plane's layer MUST reach that plane's window at the pixel shown, even when the base window is disabled. A press MUST keep its window until release. Other host points MUST reach the enabled base window, and scripted points the window under them, through the last presented content's origin (WINE-GFX-10).
-Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
+Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. Each entry into exclusive fullscreen MUST undo the first size the guest then gives the window, once its thread handles messages; later sizes MUST stay. Frames, points and planes MUST cover the whole screen at either size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
 **Verification**: Test
 
 Every presenter's frames carry only that content, while the host shows caption, frame and menu bar natively.

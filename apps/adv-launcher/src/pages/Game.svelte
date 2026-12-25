@@ -5,6 +5,7 @@
   import { appearance, prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
   import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
   import { playback } from "../lib/playback";
+  import type { GameScale as Scale } from "../lib/scaling";
   import { clampVolume } from "../lib/game-audio";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import Icon from "../components/Icon.svelte";
@@ -91,7 +92,6 @@
   let backspaceHoldTimer: ReturnType<typeof setTimeout> | undefined;
   let backspaceRepeatTimer: ReturnType<typeof setInterval> | undefined;
 
-  type Scale = "int" | "fit" | "stretch" | "fill" | "custom";
   let selectedScale = $state<Scale>();
   const scale = $derived(selectedScale ?? playback(gameId).scale);
   let customAspect = $state<number>(untrack(() => playback(gameId).customAspect));
@@ -335,7 +335,7 @@
       gestures: { top: 0, right: 0, bottom: 21, left: 0 },
     };
     const area = contentArea(base);
-    if (scale === "stretch" || scale === "fill") return { ...base, game: area };
+    if (scale === "stretch") return { ...base, game: area };
     if (scale === "custom") return { ...base, game: customRect(area, customAspect, customZoom) };
     const gw = Math.min(area.width, Math.round((area.height * 4) / 3));
     const gh = Math.min(area.height, Math.round((gw * 3) / 4));
@@ -379,14 +379,12 @@
           { value: "int", label: t("整数倍") },
           { value: "fit", label: t("适应") },
           { value: "stretch", label: t("拉伸") },
-          { value: "fill", label: t("铺满") },
           { value: "custom", label: t("自定义") },
         ]
       : [
           { value: "int", label: t("整数倍") },
           { value: "fit", label: t("适应") },
           { value: "stretch", label: t("拉伸") },
-          { value: "fill", label: t("铺满") },
         ],
   );
 
@@ -1216,7 +1214,6 @@
       zoom={customZoom}
       {naturalAspect}
       onchange={updateCustomFrame}
-      onfill={() => { pickScale("fill"); editingFrame = false; }}
       ondone={() => (editingFrame = false)}
     />
   {:else if phone && editingKeys && activeProfile}

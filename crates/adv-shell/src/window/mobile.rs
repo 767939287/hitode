@@ -216,15 +216,9 @@ impl GameView {
         if let Some(p) = self.placement.get() {
             return p.rectangle.map(f64::from);
         }
-        if self.scaling.get() == crate::Scaling::Fill {
-            let (width, height) = self.client.get();
-            return [0., 0., f64::from(width), f64::from(height)];
-        }
         self.unlatched_input_rectangle()
     }
-    /// Where the guest content maps for pointer positions. Fill scales the
-    /// whole canvas past the presented frame and crops it, so this rectangle
-    /// extends beyond the view; `frame_rectangle` stays the visible frame.
+    /// Where the presented guest content maps for pointer positions.
     fn input_rectangle(&self) -> [f64; 4] {
         if let Some(p) = self.placement.get() {
             return p.input_rectangle;

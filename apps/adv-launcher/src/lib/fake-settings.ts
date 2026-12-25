@@ -3,6 +3,7 @@ import { fontFileList, type FontFile } from "./font-setup";
 import { prefs, savePrefs, type FastForward, type Filter } from "./prefs.svelte";
 import { resolveSystem } from "./advanced";
 import type { GuestSystem, Tuning } from "./report";
+import { normalizeGameScale, type GameScale } from "./scaling";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
@@ -48,8 +49,6 @@ export const reportContents: { label: string; note: string }[] = [
 export const SAVES_GB = 0.128;
 export const CACHE_GB = 2.1;
 
-/** Per-game settings that can override a global value. */
-export type GameScale = "fit" | "int" | "stretch" | "fill" | "custom";
 export type GlyphSmoothing = "game" | "on" | "off";
 /** "auto", "sans", "serif", or "font:<name>" for a local or imported font. */
 export type FontChoice = string;
@@ -122,7 +121,14 @@ const SETUP_KEY = "adv-launcher.game-settings";
 function savedSetups(): [string, GameSetup][] {
   try {
     const saved: [string, GameSetup][] = Object.entries(JSON.parse(localStorage.getItem(SETUP_KEY) ?? "{}"));
-    for (const [, setup] of saved) setup.fontFiles = fontFileList(setup.fontFiles);
+    for (const [, setup] of saved) {
+      setup.fontFiles = fontFileList(setup.fontFiles);
+      if (setup.overrides?.scale !== undefined) {
+        const scale = normalizeGameScale(setup.overrides.scale);
+        if (scale === undefined) delete setup.overrides.scale;
+        else setup.overrides.scale = scale;
+      }
+    }
     return saved;
   }
   catch { return []; }

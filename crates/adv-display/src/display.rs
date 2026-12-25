@@ -1056,7 +1056,7 @@ impl Display {
                         published_at: self.origin + r.published_at,
                         canvas: r.frame.canvas,
                         placement: r.plan.layers.base.dst,
-                        input_rectangle: r.plan.input_rectangle(r.frame.canvas),
+                        input_rectangle: r.plan.input_rectangle(),
                         nearest: r.plan.layers.base.nearest,
                         windows: r
                             .plan

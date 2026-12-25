@@ -20,8 +20,6 @@ import { library } from "./library.svelte";
 import { prefs, savePrefs, type Accent, type Filter, type Prefs } from "./prefs.svelte";
 import { filterOverride, gameFilter, setGameFilter } from "./upscaling.svelte";
 import type { Game } from "./types";
-import { resolveScale } from "./playback";
-import { device } from "./device.svelte";
 
 // State shared by the desktop and phone settings screens.
 
@@ -104,7 +102,7 @@ export class GameForm {
 
   /** Global values the per-game settings fall back to. */
   readonly global = $derived<GameValues>({
-    scale: resolveScale(prefs.scale, device.touch, device.phone),
+    scale: prefs.scale,
     filter: prefs.filter,
     ff: prefs.fastForward,
     ...GAME_DEFAULTS,

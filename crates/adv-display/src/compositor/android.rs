@@ -165,11 +165,73 @@ fn lost_release_indices(
     indices
 }
 
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod present_fence {
+    use std::{
+        os::fd::{AsRawFd, OwnedFd, RawFd},
+        time::Duration,
+    };
+
+    const RETRY: Duration = Duration::from_millis(16);
+
+    pub(super) struct PresentFence {
+        pub(super) fd: OwnedFd,
+        watched: bool,
+    }
+    impl PresentFence {
+        pub(super) fn new(fd: OwnedFd) -> Self {
+            Self { fd, watched: false }
+        }
+
+        pub(super) fn is_ready(&self) -> bool {
+            let mut poll = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            (unsafe { libc::poll(&mut poll, 1, 0) > 0 })
+                && (poll.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+        }
+
+        pub(super) fn needs_retry(&mut self, epoll: RawFd) -> bool {
+            if !self.watched {
+                let mut event = libc::epoll_event {
+                    events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+                    u64: 1,
+                };
+                self.watched = unsafe {
+                    libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, self.fd.as_raw_fd(), &mut event)
+                        == 0
+                };
+            }
+            !self.watched
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Progress {
+        pub(super) submitted: u64,
+        pub(super) completed: u64,
+        pub(super) fence_retry: bool,
+    }
+    impl Progress {
+        pub(super) fn wake_after(&self, watchdog: Option<Duration>) -> Option<Duration> {
+            let watchdog = watchdog.filter(|_| self.completed < self.submitted);
+            if self.fence_retry {
+                Some(watchdog.map_or(RETRY, |d| d.min(RETRY)))
+            } else {
+                watchdog
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 pub use native::SurfaceCompositor;
 
 #[cfg(target_os = "android")]
 mod native {
+    use super::present_fence::{PresentFence, Progress};
     use super::*;
     use crate::compositor::*;
     use crate::plan::HostLayer;
@@ -249,35 +311,32 @@ mod native {
         assert!(fd >= -1, "invalid compositor fence");
         (fd != -1).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
     }
-    /// `None` while the fence is pending; then its signal time, or `None` inside
-    /// when it failed (the frame never reached the panel).
-    fn signal_time(fd: &OwnedFd, fences: &mut Vec<SyncFenceInfo>) -> Option<Option<i64>> {
+    /// `None` while pending, or `Some` with the signal time if known.
+    fn signal_time(fence: &PresentFence, fences: &mut Vec<SyncFenceInfo>) -> Option<Option<i64>> {
         // android/sync.h's sync_file_info query, with reusable storage instead
         // of libsync's per-call allocation. Both ioctls are nonblocking.
         unsafe {
             let request = libc::_IOWR::<SyncFileInfo>(u32::from(b'>'), 4);
             let mut info = SyncFileInfo::default();
-            assert_eq!(
-                libc::ioctl(fd.as_raw_fd(), request, &mut info),
-                0,
-                "sync file info"
-            );
+            let fd = fence.fd.as_raw_fd();
+            if libc::ioctl(fd, request, &mut info) != 0 {
+                // A readable fence without sync_file metadata has no trustworthy timestamp.
+                return fence.is_ready().then_some(None);
+            }
             match info.status {
                 0 => return None,
                 s if s < 0 => return Some(None),
                 _ => {}
             }
-            assert!(info.count > 0, "empty present fence");
+            if info.count == 0 {
+                return Some(None);
+            }
             fences.resize_with(info.count as usize, SyncFenceInfo::default);
             info.fences = fences.as_mut_ptr() as u64;
-            assert_eq!(
-                libc::ioctl(fd.as_raw_fd(), request, &mut info),
-                0,
-                "sync fence info"
-            );
-            Some(Some(
-                fences.iter().map(|f| f.timestamp).max().unwrap() as i64
-            ))
+            if libc::ioctl(fd, request, &mut info) != 0 {
+                return Some(None);
+            }
+            Some(fences.iter().map(|f| f.timestamp).max().map(|ns| ns as i64))
         }
     }
 
@@ -382,7 +441,7 @@ mod native {
         order: u64,
         serial: u64,
         latch: i64,
-        present: Option<OwnedFd>,
+        present: Option<PresentFence>,
         previous: Vec<(usize, Option<OwnedFd>)>,
         reported: bool,
     }
@@ -390,41 +449,43 @@ mod native {
     struct Inbox {
         ready: Mutex<VecDeque<Box<Completion>>>,
         wake: Condvar,
-        /// `(latest_submitted, latest_completed)` serialized with watchdog arming
-        /// so submit and complete callbacks can never race to drop or leak a timer.
-        progress: Mutex<(u64, u64)>,
+        /// Shared by the callback watchdog and the owner polling unwatched fences.
+        progress: Mutex<Progress>,
         owner: OnceLock<Signals>,
     }
     impl Inbox {
         fn track_submit(&self, order: u64) {
             let mut progress = self.progress.lock().unwrap();
-            progress.0 = progress.0.max(order);
+            progress.submitted = progress.submitted.max(order);
             if let Some(signals) = self.owner.get() {
                 signals.ensure_watchdog(NUDGE_INTERVAL);
             }
         }
         fn track_complete(&self, order: u64) {
             let mut progress = self.progress.lock().unwrap();
-            progress.1 = progress.1.max(order);
-            if progress.1 >= progress.0
+            progress.completed = progress.completed.max(order);
+            if progress.completed >= progress.submitted
+                && !progress.fence_retry
                 && let Some(signals) = self.owner.get()
             {
                 signals.arm_watchdog(None);
             }
         }
-        fn ensure_watchdog(&self, delay: Duration) {
-            let progress = self.progress.lock().unwrap();
-            if progress.1 < progress.0
-                && let Some(signals) = self.owner.get()
-            {
-                signals.ensure_watchdog(delay);
-            }
-        }
-        fn rearm_watchdog(&self, delay: Option<Duration>) {
-            let progress = self.progress.lock().unwrap();
+        fn update_wakeup(&self, action: StallAction, fence_retry: bool) {
+            let mut progress = self.progress.lock().unwrap();
+            let changed = progress.fence_retry != fence_retry;
+            progress.fence_retry = fence_retry;
+            let watchdog = match action {
+                StallAction::Idle => None,
+                StallAction::Wait(delay) | StallAction::Nudge(delay) => Some(delay),
+                StallAction::Lost { next_wait, .. } => next_wait,
+            };
             if let Some(signals) = self.owner.get() {
-                if progress.1 >= progress.0 {
-                    signals.arm_watchdog(None);
+                let delay = progress.wake_after(watchdog);
+                if !changed && matches!(action, StallAction::Idle | StallAction::Wait(_)) {
+                    if let Some(delay) = delay {
+                        signals.ensure_watchdog(delay);
+                    }
                 } else {
                     signals.arm_watchdog(delay);
                 }
@@ -536,24 +597,6 @@ mod native {
             let mut armed = self.watchdog_armed.lock().unwrap();
             self.set_watchdog_locked(&mut armed, delay);
         }
-        fn watch(&self, fd: &OwnedFd) {
-            let mut event = libc::epoll_event {
-                events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
-                u64: 1,
-            };
-            assert_eq!(
-                unsafe {
-                    libc::epoll_ctl(
-                        self.poll.as_raw_fd(),
-                        libc::EPOLL_CTL_ADD,
-                        fd.as_raw_fd(),
-                        &mut event,
-                    )
-                },
-                0,
-                "present fence registration"
-            );
-        }
         fn stop(&self) {
             self.arm_watchdog(None);
             let value = 1u64;
@@ -569,7 +612,8 @@ mod native {
         let mut event = unsafe { Box::from_raw(context.cast::<Completion>()) };
         let order = event.order;
         event.latch = unsafe { ASurfaceTransactionStats_getLatchTime(stats) };
-        event.present = owned(unsafe { ASurfaceTransactionStats_getPresentFenceFd(stats) });
+        event.present = owned(unsafe { ASurfaceTransactionStats_getPresentFenceFd(stats) })
+            .map(PresentFence::new);
         for (surface, fence) in &mut event.previous {
             *fence = owned(unsafe {
                 ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, *surface as Handle)
@@ -577,11 +621,6 @@ mod native {
         }
         let inbox = event.inbox.take().unwrap();
         inbox.track_complete(order);
-        if let Some(signals) = inbox.owner.get()
-            && let Some(fd) = &event.present
-        {
-            signals.watch(fd);
-        }
         inbox.ready.lock().unwrap().push_back(event);
         inbox.wake.notify_one();
         if let Some(signals) = inbox.owner.get() {
@@ -785,7 +824,8 @@ mod native {
             let (signals, thread) = Signals::new(wake);
             assert!(self.inbox.owner.set(signals).is_ok());
             self.signal_thread = Some(thread);
-            self.inbox.rearm_watchdog(Some(NUDGE_INTERVAL));
+            self.inbox
+                .update_wakeup(StallAction::Wait(NUDGE_INTERVAL), false);
         }
         fn detach(&mut self) -> Option<Fence> {
             self.held.clear();
@@ -813,7 +853,7 @@ mod native {
                 .unwrap();
             let fence = if let Some(i) = ready.iter().position(|e| e.order == order) {
                 let mut event = ready.remove(i).unwrap();
-                event.present.take().map(Fence::from_fd)
+                event.present.take().map(|fence| Fence::from_fd(fence.fd))
             } else {
                 debug_assert!(wait.timed_out());
                 self.inbox.track_complete(order);
@@ -1144,23 +1184,13 @@ mod native {
                 self.pending.push_back(event);
             }
             let now = Instant::now();
-            match self.tracker.poll(now) {
-                StallAction::Idle => {}
-                StallAction::Wait(delay) => {
-                    self.inbox.ensure_watchdog(delay);
-                }
-                StallAction::Nudge(next) => {
-                    self.nudge();
-                    self.inbox.rearm_watchdog(Some(next));
-                }
-                StallAction::Lost {
-                    order,
-                    serial,
-                    next_wait,
-                } => {
+            let action = self.tracker.poll(now);
+            match action {
+                StallAction::Idle | StallAction::Wait(_) => {}
+                StallAction::Nudge(_) => self.nudge(),
+                StallAction::Lost { order, serial, .. } => {
                     self.drained = self.drained.max(order);
                     self.inbox.track_complete(order);
-                    self.inbox.rearm_watchdog(next_wait);
                     let held_pairs: Vec<(usize, u64)> =
                         self.held.iter().map(|(s, n, _)| (*s, *n)).collect();
                     let live_surfaces: Vec<usize> = self
@@ -1183,11 +1213,19 @@ mod native {
                     });
                 }
             }
-            // Keep unsignaled present fences and report their shown time on a
-            // later drain. Latch reports and shown updates are oldest first.
+            // Keep unsignaled present fences and retry on the owner thread if epoll rejects one.
+            let mut fence_retry = false;
             for event in &mut self.pending {
-                let signaled = match &event.present {
-                    Some(fd) => signal_time(fd, &mut self.fences),
+                let signaled = match &mut event.present {
+                    Some(fence) => {
+                        let status = signal_time(fence, &mut self.fences);
+                        if status.is_none()
+                            && let Some(signals) = self.inbox.owner.get()
+                        {
+                            fence_retry |= fence.needs_retry(signals.poll.as_raw_fd());
+                        }
+                        status
+                    }
                     None => Some(None),
                 };
                 let shown = signaled.flatten().map(|ns| self.clock.instant(ns));
@@ -1212,6 +1250,7 @@ mod native {
                     i += 1;
                 }
             }
+            self.inbox.update_wakeup(action, fence_retry);
         }
     }
     impl Drop for SurfaceCompositor {
@@ -1233,6 +1272,57 @@ mod native {
 mod tests {
     use super::*;
     use crate::plan::{Region, Source};
+
+    // spec: AND-APP-10, HOST-VIEW-11
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn failed_fence_watch_keeps_pending_fd_and_retries() {
+        use super::present_fence::{PresentFence, Progress};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let mut fence = PresentFence::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let mut progress = Progress {
+            submitted: 1,
+            completed: 1,
+            fence_retry: fence.needs_retry(-1),
+        };
+        assert!(progress.fence_retry);
+        assert!(!fence.is_ready());
+        assert_eq!(fence.fd.as_raw_fd(), fd);
+        assert_eq!(progress.wake_after(None), Some(Duration::from_millis(16)));
+        progress.submitted = 2;
+        let watchdog = Some(Duration::from_millis(120));
+        assert_eq!(
+            progress.wake_after(watchdog),
+            Some(Duration::from_millis(16))
+        );
+        progress.completed = 2;
+        assert_eq!(
+            progress.wake_after(watchdog),
+            Some(Duration::from_millis(16))
+        );
+
+        let epoll = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        assert!(epoll >= 0);
+        let epoll = unsafe { OwnedFd::from_raw_fd(epoll) };
+        progress.fence_retry = fence.needs_retry(epoll.as_raw_fd());
+        assert!(!progress.fence_retry);
+        assert!(!fence.needs_retry(epoll.as_raw_fd()));
+        assert_eq!(progress.wake_after(None), None);
+        let value = 1u64;
+        assert_eq!(
+            unsafe { libc::write(fd, (&value as *const u64).cast(), 8) },
+            8
+        );
+        let mut event = libc::epoll_event { events: 0, u64: 0 };
+        assert_eq!(
+            unsafe { libc::epoll_wait(epoll.as_raw_fd(), &mut event, 1, 0) },
+            1
+        );
+        assert!(fence.is_ready());
+    }
 
     #[test]
     fn transforms() {

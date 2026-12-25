@@ -23,11 +23,10 @@
     zoom: number;
     naturalAspect: number | null;
     onchange: (aspect: number, zoom: number) => void;
-    onfill: () => void;
     ondone: () => void;
   }
 
-  let { layout, aspect, zoom, naturalAspect, onchange, onfill, ondone }: Props = $props();
+  let { layout, aspect, zoom, naturalAspect, onchange, ondone }: Props = $props();
 
   const android = $derived(device.platform === "android");
   const area = $derived(contentArea(layout));
@@ -221,7 +220,6 @@
         <button type="button" class="pill" class:on={selectedPreset === p.label} aria-pressed={selectedPreset === p.label}
           onclick={() => applyPreset(p.label, p.aspect, currentZoom)}>{p.label}</button>
       {/each}
-      <button type="button" class="pill" onclick={onfill}>{t("满屏")}</button>
     </div>
     <button type="button" class="done" onclick={ondone}>{t("完成")}</button>
   </div>
