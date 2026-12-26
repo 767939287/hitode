@@ -742,7 +742,7 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 
 ### WINE-AUD-11 Remaining Wine exports
 
-**Rule**: The WinMM images MUST retain Wine 11 export names and ordinals. The time, mme and misc API-set contracts MUST resolve to `winmmbase.dll` for application-local WinMM imports.
+**Rule**: The WinMM images MUST retain Wine 11 export names and ordinals. The time, mme and misc API-set contracts MUST resolve to `winmmbase.dll` for application-local WinMM imports. A contract's last version number MUST NOT affect that resolution.
 Native forwarding MUST bind imports through the entering image, and callbacks MUST retain that image across guest-thread dispatch. `winmmbase.dll!OpenDriver` MUST delegate to the original Wine module.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/winmm.spec`.

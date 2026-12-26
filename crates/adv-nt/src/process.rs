@@ -279,14 +279,20 @@ pub struct Process {
     pub thread: FirstThread,
 }
 
-/// Contract supplied by a device front in place of Wine's default host.
+/// API set contracts a device front hosts in place of Wine's default module.
+/// Each contract omits its last version number, which the loader ignores.
 pub struct ApiSetHost(pub &'static [(&'static str, &'static str)]);
 
 impl ApiSetHost {
-    fn apply(&self, map: &mut Vec<u8>) {
+    fn apply(&self, map: &mut Vec<u8>) -> Result<(), Error> {
         for &(contract, host) in self.0 {
-            let _ = Self::apply_one(map, contract, host);
+            Self::apply_one(map, contract, host).ok_or_else(|| {
+                Error::Context(format!(
+                    "apisetschema.dll has no replaceable host for {contract}"
+                ))
+            })?;
         }
+        Ok(())
     }
 
     fn apply_one(map: &mut Vec<u8>, contract: &str, host: &str) -> Option<()> {
@@ -302,7 +308,8 @@ impl ApiSetHost {
         for i in 0..field(12)? {
             let entry = entries + 24 * i;
             let start = field(entry + 4)?;
-            if map.get(start..start + field(entry + 8)?)? != contract {
+            // As Wine's `get_apiset_entry`: compare only the hashed part.
+            if map.get(start..start + field(entry + 12)?)? != contract {
                 continue;
             }
             let value = field(entry + 16)?;
@@ -536,7 +543,7 @@ pub fn start_connected<B: Backend>(
     // names, which holds offsets from its own start.
     let mut map = api_set_map(apisets)?.to_vec();
     if let Some(hosts) = machine.ext.try_get::<ApiSetHost>() {
-        hosts.apply(&mut map);
+        hosts.apply(&mut map)?;
     }
     let at = memory::allocate_committed(
         &mut machine.cpu,
@@ -1078,8 +1085,9 @@ mod tests {
         let contracts = [
             "api-ms-win-mm-time-l1-1-0",
             "api-ms-win-mm-mme-l1-1-0",
-            "api-ms-win-mm-misc-l1-1-0",
+            "api-ms-win-mm-misc-l1-1-1",
         ];
+        let hashed = |length: u32| length - wide("-0").len() as u32;
         let mut map = vec![0u8; 28 + contracts.len() * 24 + contracts.len() * 20];
         let mut names = Vec::new();
         for contract in contracts {
@@ -1097,7 +1105,7 @@ mod tests {
             for (at, n) in [
                 (entry + 4, name_offset),
                 (entry + 8, name_length),
-                (entry + 12, name_length),
+                (entry + 12, hashed(name_length)),
                 (entry + 16, value as u32),
                 (entry + 20, 1),
                 (value + 12, original),
@@ -1116,12 +1124,12 @@ mod tests {
         }
 
         let host = ApiSetHost(&[
-            ("api-ms-win-mm-time-l1-1-0", "winmmbase.dll"),
-            ("api-ms-win-mm-mme-l1-1-0", "winmmbase.dll"),
-            ("api-ms-win-mm-misc-l1-1-0", "winmmbase.dll"),
+            ("api-ms-win-mm-time-l1-1", "winmmbase.dll"),
+            ("api-ms-win-mm-mme-l1-1", "winmmbase.dll"),
+            ("api-ms-win-mm-misc-l1-1", "winmmbase.dll"),
         ]);
         let original_end = map.len();
-        host.apply(&mut map);
+        host.apply(&mut map).unwrap();
 
         assert_eq!(&map[original as usize..original_end], old_host);
         for index in 0..contracts.len() {
@@ -1136,6 +1144,8 @@ mod tests {
             u32::from_le_bytes(map[4..8].try_into().unwrap()) as usize,
             map.len()
         );
+        let absent = ApiSetHost(&[("api-ms-win-mm-misc-l2-1", "winmmbase.dll")]);
+        assert!(matches!(absent.apply(&mut map), Err(Error::Context(_))));
     }
 
     // spec: NT-PROC-2, NT-PROC-4

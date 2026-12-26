@@ -1,5 +1,5 @@
 /* WinMM API-set forwarding through an application-local proxy.
- * Build: i686-w64-mingw32-gcc -O2 -Wall -shared -Wl,--kill-at -DWINMM_PROXY_DLL winmm_proxy.c -o winmm.dll
+ * Build: i686-w64-mingw32-gcc -O2 -Wall -shared -Wl,--kill-at -DWINMM_PROXY_DLL winmm_proxy.c -o winmm_proxy.dll
  * Build: i686-w64-mingw32-gcc -O2 -Wall winmm_proxy.c -o winmm_proxy_probe.exe */
 #ifdef WINMM_PROXY_DLL
 #define _WINMM_
@@ -8,25 +8,44 @@
 #include <stdio.h>
 
 #ifdef WINMM_PROXY_DLL
-typedef UINT (WINAPI *get_num_devs_fn)(void);
-typedef MMRESULT (WINAPI *wave_open_fn)(LPHWAVEOUT, UINT, LPCWAVEFORMATEX,
-                                    DWORD_PTR, DWORD_PTR, DWORD);
-typedef MMRESULT (WINAPI *wave_close_fn)(HWAVEOUT);
-typedef MMRESULT (WINAPI *time_set_fn)(UINT, UINT, LPTIMECALLBACK, DWORD_PTR, UINT);
-typedef MMRESULT (WINAPI *time_kill_fn)(UINT);
-typedef UINT (WINAPI *mci_device_id_fn)(LPCWSTR);
+/* The loader resolves a static import's contract against the modules already
+ * loaded by name, so only static imports can bind the proxy to itself;
+ * LoadLibrary takes a contract straight to the system directory. MinGW has no
+ * import libraries for these contracts. Each import here is a descriptor of
+ * its own whose address slot is the C variable `imported_NAME`. */
+#define IMPORT(dll, result, name, parameters) \
+    extern result (WINAPI *const imported_##name) parameters; \
+    __asm__(".section .idata$2,\"w\"\n" \
+            ".rva lookup_" #name "\n.long 0, 0\n" \
+            ".rva module_" #name "\n.rva _imported_" #name "\n" \
+            ".section .idata$4,\"w\"\n" \
+            "lookup_" #name ": .rva hint_" #name "\n.long 0\n" \
+            ".section .idata$5,\"w\"\n.globl _imported_" #name "\n" \
+            "_imported_" #name ": .rva hint_" #name "\n.long 0\n" \
+            ".section .idata$6,\"w\"\n.balign 2\n" \
+            "hint_" #name ": .short 0\n.asciz \"" #name "\"\n" \
+            ".section .idata$7,\"w\"\n" \
+            "module_" #name ": .asciz \"" dll "\"\n" \
+            ".text\n")
 
-static HMODULE contract(const WCHAR *name)
+IMPORT("api-ms-win-mm-time-l1-1-0.dll", DWORD, timeGetTime, (void));
+IMPORT("api-ms-win-mm-mme-l1-1-0.dll", UINT, waveOutGetNumDevs, (void));
+IMPORT("api-ms-win-mm-mme-l1-1-0.dll", MMRESULT, waveOutOpen,
+       (LPHWAVEOUT, UINT, LPCWAVEFORMATEX, DWORD_PTR, DWORD_PTR, DWORD));
+IMPORT("api-ms-win-mm-mme-l1-1-0.dll", MMRESULT, waveOutClose, (HWAVEOUT));
+IMPORT("api-ms-win-mm-misc-l1-1-0.dll", FOURCC, mmioStringToFOURCCA, (LPCSTR, UINT));
+IMPORT("winmmbase.dll", MMRESULT, timeSetEvent,
+       (UINT, UINT, LPTIMECALLBACK, DWORD_PTR, UINT));
+IMPORT("winmmbase.dll", MMRESULT, timeKillEvent, (UINT));
+
+__declspec(dllexport) DWORD WINAPI timeGetTime(void)
 {
-    return LoadLibraryW(name);
+    return imported_timeGetTime();
 }
 
 __declspec(dllexport) UINT WINAPI waveOutGetNumDevs(void)
 {
-    HMODULE module = contract(L"api-ms-win-mm-mme-l1-1-0.dll");
-    get_num_devs_fn function = module
-        ? (get_num_devs_fn)GetProcAddress(module, "waveOutGetNumDevs") : NULL;
-    return function ? function() : (UINT)-1;
+    return imported_waveOutGetNumDevs();
 }
 
 __declspec(dllexport) MMRESULT WINAPI waveOutOpen(LPHWAVEOUT out, UINT device,
@@ -34,44 +53,29 @@ __declspec(dllexport) MMRESULT WINAPI waveOutOpen(LPHWAVEOUT out, UINT device,
                                                    DWORD_PTR callback, DWORD_PTR instance,
                                                    DWORD flags)
 {
-    HMODULE module = contract(L"api-ms-win-mm-mme-l1-1-0.dll");
-    wave_open_fn function = module
-        ? (wave_open_fn)GetProcAddress(module, "waveOutOpen") : NULL;
-    return function ? function(out, device, format, callback, instance, flags) : (UINT)-1;
+    return imported_waveOutOpen(out, device, format, callback, instance, flags);
 }
 
 __declspec(dllexport) MMRESULT WINAPI waveOutClose(HWAVEOUT output)
 {
-    HMODULE module = contract(L"api-ms-win-mm-mme-l1-1-0.dll");
-    wave_close_fn function = module
-        ? (wave_close_fn)GetProcAddress(module, "waveOutClose") : NULL;
-    return function ? function(output) : (UINT)-1;
+    return imported_waveOutClose(output);
+}
+
+__declspec(dllexport) FOURCC WINAPI mmioStringToFOURCCA(LPCSTR text, UINT flags)
+{
+    return imported_mmioStringToFOURCCA(text, flags);
 }
 
 __declspec(dllexport) MMRESULT WINAPI timeSetEvent(UINT delay, UINT resolution,
                                                     LPTIMECALLBACK callback,
                                                     DWORD_PTR user, UINT flags)
 {
-    HMODULE module = contract(L"api-ms-win-mm-time-l1-1-0.dll");
-    time_set_fn function = module
-        ? (time_set_fn)GetProcAddress(module, "timeSetEvent") : NULL;
-    return function ? function(delay, resolution, callback, user, flags) : 0;
-}
-
-__declspec(dllexport) UINT WINAPI mciGetDeviceIDW(LPCWSTR name)
-{
-    HMODULE module = contract(L"api-ms-win-mm-misc-l1-1-0.dll");
-    mci_device_id_fn function = module
-        ? (mci_device_id_fn)GetProcAddress(module, "mciGetDeviceIDW") : NULL;
-    return function ? function(name) : 0;
+    return imported_timeSetEvent(delay, resolution, callback, user, flags);
 }
 
 __declspec(dllexport) MMRESULT WINAPI timeKillEvent(UINT timer)
 {
-    HMODULE module = contract(L"api-ms-win-mm-time-l1-1-0.dll");
-    time_kill_fn function = module
-        ? (time_kill_fn)GetProcAddress(module, "timeKillEvent") : NULL;
-    return function ? function(timer) : 1;
+    return imported_timeKillEvent(timer);
 }
 #else
 #include <mmsystem.h>
@@ -107,7 +111,9 @@ int main(void)
     MMRESULT (WINAPI *close_wave)(HWAVEOUT);
     MMRESULT (WINAPI *set_timer)(UINT, UINT, LPTIMECALLBACK, DWORD_PTR, UINT);
     MMRESULT (WINAPI *kill_timer)(UINT);
-    UINT (WINAPI *mci_device_id)(LPCWSTR);
+    FOURCC (WINAPI *string_to_fourcc)(LPCSTR, UINT);
+    DWORD (WINAPI *get_time)(void);
+    DWORD started;
     WAVEFORMATEX format = {WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0};
     HWAVEOUT output = NULL;
     HANDLE timer_event;
@@ -119,7 +125,8 @@ int main(void)
     close_wave = (void *)GetProcAddress(proxy, "waveOutClose");
     set_timer = (void *)GetProcAddress(proxy, "timeSetEvent");
     kill_timer = (void *)GetProcAddress(proxy, "timeKillEvent");
-    mci_device_id = (void *)GetProcAddress(proxy, "mciGetDeviceIDW");
+    string_to_fourcc = (void *)GetProcAddress(proxy, "mmioStringToFOURCCA");
+    get_time = (void *)GetProcAddress(proxy, "timeGetTime");
     if (!get_num_devs) {
         puts("proxy missing waveOutGetNumDevs");
         fflush(stdout);
@@ -130,12 +137,16 @@ int main(void)
         fflush(stdout);
         return 12;
     }
-    if (!open_wave || !close_wave || !set_timer || !kill_timer || !mci_device_id) {
+    if (!open_wave || !close_wave || !set_timer || !kill_timer ||
+        !string_to_fourcc || !get_time) {
         puts("proxy missing a WinMM export");
         fflush(stdout);
         return 13;
     }
-    if (mci_device_id(L"hitode-missing-device") != 0) return 14;
+    if (string_to_fourcc("RIFF", 0) != mmioFOURCC('R', 'I', 'F', 'F')) return 14;
+    started = get_time();
+    Sleep(30);
+    if (get_time() - started < 15) return 15;
 
     callback_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!callback_event) return 3;

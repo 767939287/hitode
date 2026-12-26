@@ -1437,9 +1437,6 @@ impl DirectDraw {
             return Ok(0);
         }
         if id == api::DD_CREATE || id == api::DD_CREATE_OLD {
-            if a[1] == 0 {
-                return Ok(INVALID);
-            }
             let (outer, version) = if id == api::DD_CREATE_OLD {
                 (a[2], 1)
             } else {
@@ -1447,6 +1444,9 @@ impl DirectDraw {
             };
             if outer != 0 {
                 return Ok(0x8004_0110); // CLASS_E_NOAGGREGATION
+            }
+            if a[1] == 0 {
+                return Ok(INVALID);
             }
             if id == api::DD_CREATE && (a[2] == 0 || m.arg_read(a[2], 16)?.as_ref() != IID_DDRAW7) {
                 return Ok(INVALID);

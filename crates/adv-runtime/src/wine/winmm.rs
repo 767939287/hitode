@@ -129,12 +129,13 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
         }
         std::fs::write(&saved, original).map_err(|e| e.to_string())?;
     }
-    // An application-local winmm can itself import the timer contract.
-    // Resolving it back to winmm would make its forwarding exports recurse.
+    // An application-local winmm can itself import these contracts, as the
+    // Windows module does. Resolving them back to winmm would make its
+    // forwarding exports recurse.
     machine.ext.insert(adv_nt::process::ApiSetHost(&[
-        ("api-ms-win-mm-time-l1-1-0", BASE_MODULE),
-        ("api-ms-win-mm-mme-l1-1-0", BASE_MODULE),
-        ("api-ms-win-mm-misc-l1-1-0", BASE_MODULE),
+        ("api-ms-win-mm-time-l1-1", BASE_MODULE),
+        ("api-ms-win-mm-mme-l1-1", BASE_MODULE),
+        ("api-ms-win-mm-misc-l1-1", BASE_MODULE),
     ]));
     machine.ext.insert(Stats::default());
     machine.ext.insert(wave::Waves::default());

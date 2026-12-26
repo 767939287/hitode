@@ -17,7 +17,6 @@ mod wine {
 }
 
 // spec: WINE-AUD-11
-#[cfg(feature = "gpu")]
 #[test]
 fn winmm_application_proxy_uses_all_multimedia_api_sets() {
     let Some(wine::Wine { dist, probes }) = wine::wine() else {
@@ -26,7 +25,9 @@ fn winmm_application_proxy_uses_all_multimedia_api_sets() {
     let root = std::env::temp_dir().join(format!("adv-wine-winmm-proxy-{}", std::process::id()));
     let game = root.join("probe");
     std::fs::create_dir_all(&game).unwrap();
-    std::fs::copy(probes.join("winmm.dll"), game.join("winmm.dll")).unwrap();
+    // Other tests start programs from the probe directory, where a DLL under
+    // its system name would replace Wine's.
+    std::fs::copy(probes.join("winmm_proxy.dll"), game.join("winmm.dll")).unwrap();
     std::fs::copy(
         probes.join("winmm_proxy_probe.exe"),
         game.join("winmm_proxy_probe.exe"),

@@ -93,6 +93,15 @@ fn directdraw_create_matches_windows_selector_and_error_behavior() {
         ));
         assert_eq!(m.cpu.read_u32(output).unwrap(), 0xdead_beef);
     }
+    for (id, args) in [
+        (api::DD_CREATE_OLD, vec![0, 0, 1]),
+        (api::DD_CREATE, vec![0, 0, DATA + 128, 1]),
+    ] {
+        assert!(matches!(
+            front::call(&mut env(&mut m), id, &args),
+            Outcome::Return(0x8004_0110)
+        ));
+    }
 }
 
 #[test]
