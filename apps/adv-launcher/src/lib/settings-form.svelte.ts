@@ -3,7 +3,6 @@ import {
   GAME_DEFAULTS,
   codepagePreview,
   fakeRegistryFiles,
-  fakeReports,
   fakeRoots,
   loadGameSetup,
   loadMissingFonts,
@@ -25,8 +24,10 @@ import type { Game } from "./types";
 
 export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
   prefs[key] = value;
-  // Changing the switch answers the first-lookup question too.
+  // Changing a switch answers the guide's question too.
   if (key === "fetchVndb") prefs.vndbAsked = true;
+  if (key === "fetchVndb" || key === "fetchNextmoe" || key === "fetchBangumi") prefs.sourcesAsked = true;
+  if (key === "sourceOrder") library.applySourceOrder();
   savePrefs();
 }
 
@@ -41,15 +42,10 @@ export const ACCENTS: { value: Accent; label: string }[] = [
   { value: "graphite", label: "石墨" },
 ];
 
-/** Library folders and sent reports; kept for the session. */
+/** Library folders kept for the session. */
 class GeneralSettings {
   roots = $state<LibraryRoot[]>(fakeRoots.map((r) => ({ ...r })));
-  withdrawn = $state<Record<string, boolean>>({});
   keyReset = $state(false);
-
-  readonly reports = $derived(
-    fakeReports.map((r) => ({ ...r, title: library.get(r.gameId)?.title ?? t("已移除的游戏") })),
-  );
 
   rootMeta(root: LibraryRoot): string {
     const count = library.games.filter((g) => g.path.startsWith(root.path + "/")).length;

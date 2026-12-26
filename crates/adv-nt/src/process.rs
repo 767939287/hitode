@@ -8,6 +8,8 @@
 //! `RtlUserThreadStart`, as in Wine.
 
 mod creation;
+mod desktop_tls;
+pub use desktop_tls::init_desktop_tls;
 pub mod signals;
 pub(crate) use creation::respawn;
 pub use creation::{Child, Children};
@@ -81,6 +83,7 @@ mod ldr {
     pub const DLL_BASE: u32 = 0x18;
     pub const FULL_DLL_NAME: u32 = 0x24;
     pub const BASE_DLL_NAME: u32 = 0x2c;
+    pub const TLS_INDEX: u32 = 0x3a;
 }
 
 fn is_system_module_path(full: &str, name: &str) -> bool {
@@ -138,24 +141,38 @@ pub struct LoadedModule {
 /// Observe Wine's loaded PE images without running guest code.
 pub fn loaded_modules(cpu: &dyn Guest, peb: u32) -> Result<Vec<LoadedModule>, String> {
     let read = |at| cpu.read_u32(at).map_err(|e| e.to_string());
-    let loader = read(peb + peb::LDR)?;
-    if loader == 0 {
-        return Ok(Vec::new());
-    }
-    let head = loader + ldr::IN_LOAD_ORDER;
-    let mut entry = read(head)?;
     let mut modules = Vec::new();
-    // As module_base: diagnostic reads of guest-owned lists must be bounded.
-    for _ in 0..65536 {
-        if entry == head {
-            return Ok(modules);
-        }
+    for entry in loader_entries(cpu, peb)? {
         modules.push(LoadedModule {
             base: read(entry + ldr::DLL_BASE)?,
             size: read(entry + 0x20)?, // LDR_DATA_TABLE_ENTRY.SizeOfImage
             name: read_unicode_string(cpu, entry + ldr::BASE_DLL_NAME)
                 .ok_or("unreadable loader module name")?,
         });
+    }
+    Ok(modules)
+}
+
+fn loader_entries(cpu: &dyn Guest, peb: u32) -> Result<Vec<u32>, String> {
+    let read = |at| cpu.read_u32(at).map_err(|e| e.to_string());
+    let loader = read(peb + peb::LDR)?;
+    if loader == 0 {
+        return Ok(Vec::new());
+    }
+    let head = loader
+        .checked_add(ldr::IN_LOAD_ORDER)
+        .ok_or("invalid loader address")?;
+    let mut entry = read(head)?;
+    let mut entries = Vec::new();
+    // As module_base: reads of guest-owned lists must be bounded.
+    for _ in 0..65536 {
+        if entry == head {
+            return Ok(entries);
+        }
+        entry
+            .checked_add(ldr::TLS_INDEX + 1)
+            .ok_or("invalid loader entry")?;
+        entries.push(entry);
         entry = read(entry)?;
     }
     Err("Wine loader list did not terminate".into())
@@ -1002,7 +1019,7 @@ mod tests {
     use adv_cpu::backend::Prot;
     use adv_machine::{Clock, Outcome, layout::PARK_ADDR};
 
-    // spec: NT-PROC-4
+    // spec: NT-PROC-2, NT-PROC-4
     #[test]
     fn wine_thread_capacity_returns_a_status_and_reuses_the_last_teb() {
         let mut machine = Machine::new(
@@ -1066,7 +1083,7 @@ mod tests {
         assert!(machine.sys.terminate_context_stopped(fixed as u32, 0));
         // Spawning one thread reclaims both retired dynamic TEBs and reuses the higher
         // reservation, leaving `teb` unmapped so ThreadZeroTlsCell must skip retired contexts.
-        let _reclaimed = machine.spawn("reclaimed", PARK_ADDR, &[], 0).unwrap();
+        let reclaimed = machine.spawn("reclaimed", PARK_ADDR, &[], 0).unwrap();
         assert!(machine.sys.vm.region(teb).is_none());
         assert!(machine.cpu.read_u32(teb).is_err());
         machine
@@ -1077,13 +1094,21 @@ mod tests {
                     .write_u32(slot_index + 0xe10 + 12, 0x1234_5678)
                     .unwrap();
                 let live_teb = env.sys.contexts[0].teb;
+                let peer_teb = env.sys.contexts[reclaimed as usize].teb;
+                env.cpu.write_u32(peer_teb + 0xe10 + 12, 1).unwrap();
                 env.cpu
                     .write_u32(live_teb + 0xe10 + 12, 0xdead_beef)
                     .unwrap();
                 assert!(matches!(
                     crate::information::set_thread(env, &[u32::MAX - 1, 8, slot_index, 4]),
+                    Outcome::Return(status::NOT_IMPLEMENTED)
+                ));
+                assert_eq!(env.cpu.read_u32(peer_teb + 0xe10 + 12).unwrap(), 1);
+                assert!(matches!(
+                    crate::information::set_thread(env, &[u32::MAX - 1, 10, slot_index, 4]),
                     Outcome::Return(status::SUCCESS)
                 ));
+                assert_eq!(env.cpu.read_u32(peer_teb + 0xe10 + 12).unwrap(), 0);
                 assert_eq!(env.cpu.read_u32(live_teb + 0xe10 + 12).unwrap(), 0);
                 assert_eq!(
                     env.cpu.read_u32(slot_index + 0xe10 + 12).unwrap(),

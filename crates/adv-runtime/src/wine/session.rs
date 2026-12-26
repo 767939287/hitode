@@ -485,6 +485,26 @@ pub(super) fn link(source: &Path, target: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(source, target).map_err(|e| format!("{}: {e}", target.display()))
 }
 
+/// Empty directories can disappear in transit, and an existing users tree
+/// is never replaced by the template. Keep the directory named by TEMP
+/// and TMP available without overwriting a player's files (WINE-SES-3).
+fn ensure_user_temp(drive: &Path) -> Result<(), String> {
+    let mut path = drive.to_owned();
+    for part in ["users", "Player", "AppData", "Local", "Temp"] {
+        if let Some(existing) = find_ci_child(&path, part) {
+            if !existing.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                return Ok(());
+            }
+            path = existing;
+        } else {
+            path.push(part);
+            std::fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            adv_wineserver::names_changed();
+        }
+    }
+    Ok(())
+}
+
 /// Create or refresh the prefix; returns it and drive C:.
 fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
     let prefix = config.prefix.to_owned();
@@ -524,6 +544,7 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
             }
         }
     }
+    ensure_user_temp(&drive)?;
     let windows = drive.join("windows");
     for directory in [
         windows.join("system32"),
@@ -577,8 +598,29 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
             .ok_or_else(|| format!("links.tsv: {line}"))?;
         link(&config.dist.join(MODULES).join(module), &drive.join(path))?;
     }
+    ensure_documents(&drive)?;
     super::dmsynth::ensure_gm_dls(&drive)?;
     Ok((prefix, drive))
+}
+
+/// SHGetFolderPath(CSIDL_PERSONAL) checks that the folder exists. The
+/// template can lose empty directories, and an existing users tree is
+/// preserved on refresh. Never traverse a link into another profile.
+fn ensure_documents(drive: &Path) -> Result<(), String> {
+    let mut path = drive.to_owned();
+    for part in ["users", "Player", "Documents"] {
+        if let Some(existing) = find_ci_child(&path, part) {
+            if !existing.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                return Ok(());
+            }
+            path = existing;
+        } else {
+            path.push(part);
+            std::fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            adv_wineserver::names_changed();
+        }
+    }
+    Ok(())
 }
 
 /// A machine for one of the session's processes, with the graphics fronts
@@ -905,6 +947,10 @@ impl Session {
         machine.ext.insert(milestones.clone());
         machine.ext.get_mut::<SurfaceStore>().milestones = Some(milestones.clone());
         prepare(&mut machine)?;
+        machine.sys.paces_frames = prepared
+            .host_image
+            .as_deref()
+            .is_some_and(super::musica::runs);
         let hotpatch = hotpatch::load(&prefix, prepared.host_image.as_deref());
         machine.ext.insert(hotpatch.clone());
         // A program's output replaces the game's; its input reads what it is
@@ -1081,6 +1127,7 @@ impl Session {
             return Stop::Exited(code);
         }
         let frame = self.presented_frames();
+        let foreground = self.foreground;
         let mut check_children = true;
         let mut check_delivery = true;
         loop {
@@ -1225,6 +1272,20 @@ impl Session {
                 _ => {
                     self.idle.remove(&id);
                 }
+            }
+            // Let the live reader reattach before another process can take
+            // the foreground again in this run.
+            if self.foreground != foreground && super::text_records::lines_only(&self.machine.ext) {
+                return Stop::Paused;
+            }
+            if matches!(result, SliceResult::Complete(RunResult::HostRequest))
+                && self
+                    .machine
+                    .ext
+                    .try_get::<probes::Provider>()
+                    .is_some_and(|provider| provider.ready)
+            {
+                return Stop::Paused;
             }
             if stop_frame && self.presented_frames() != frame {
                 return Stop::Paused;
@@ -1381,6 +1442,12 @@ impl Session {
             .ext
             .get_mut::<SurfaceStore>()
             .transfer_frame_mailbox_to(target.ext.get_mut::<SurfaceStore>(), &memory)?;
+        // Only the foreground process owns the live reader. Addresses and
+        // font identifiers belong to its address space.
+        if super::text_records::lines_only(&self.machine.ext) {
+            self.set_text_records(false);
+            super::text_records::start_lines(&mut target.ext);
+        }
         self.shared.driver.borrow_mut().parked.insert(id, target);
         self.foreground = id;
         self.select(current)
@@ -1819,6 +1886,12 @@ impl Session {
     /// the records not yet taken and removes the text probes.
     pub fn set_text_records(&mut self, enabled: bool) {
         if !enabled {
+            if super::text_records::lines_only(&self.machine.ext) {
+                self.machine.before_run = None;
+                if let Some(provider) = self.machine.ext.try_get_mut::<probes::Provider>() {
+                    *provider = Default::default();
+                }
+            }
             probes::set(&mut self.machine, Vec::new());
         }
         let machine = &mut self.machine;
@@ -1829,6 +1902,16 @@ impl Session {
                 .get_mut::<super::fonts::Fonts>()
                 .recorded
                 .clear();
+        }
+    }
+
+    /// Collect drawn lines and probes for this session's foreground process.
+    pub fn set_text_lines(&mut self, enabled: bool) {
+        if !enabled || super::text_records::lines_only(&self.machine.ext) {
+            self.set_text_records(false);
+        }
+        if enabled {
+            super::text_records::start_lines(&mut self.machine.ext);
         }
     }
 
@@ -1940,6 +2023,32 @@ mod server_quiet;
 
 #[cfg(test)]
 mod link_tests {
+    // spec: WINE-SES-3, WINE-SYS-15
+    #[test]
+    fn user_temp_survives_partial_templates_and_existing_profiles() {
+        let root = std::env::temp_dir().join(format!("adv-user-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let drive = root.join("drive_c");
+        let profile = drive.join("users/player");
+        std::fs::create_dir_all(&profile).unwrap();
+        super::ensure_user_temp(&drive).unwrap();
+        let temp = profile.join("AppData/Local/Temp");
+        std::fs::write(temp.join("kept"), b"saved").unwrap();
+        super::ensure_user_temp(&drive).unwrap();
+        assert_eq!(std::fs::read(temp.join("kept")).unwrap(), b"saved");
+        std::fs::remove_dir_all(&temp).unwrap();
+        std::fs::write(&temp, b"occupied").unwrap();
+        super::ensure_user_temp(&drive).unwrap();
+        assert_eq!(std::fs::read(&temp).unwrap(), b"occupied");
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::remove_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(&outside, &profile).unwrap();
+        super::ensure_user_temp(&drive).unwrap();
+        assert!(!outside.join("AppData").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_dangling_link_is_replaced() {
         let root = std::env::temp_dir().join(format!("adv-dangling-link-{}", std::process::id()));
@@ -1987,7 +2096,33 @@ mod link_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    // spec: WINE-SES-1, WINE-SYS-15
+    // spec: WINE-SES-3, WINE-SYS-15
+    #[test]
+    fn documents_respects_profile_case_and_existing_entries() {
+        let root = std::env::temp_dir().join(format!("adv-documents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let drive = root.join("drive_c");
+        let profile = drive.join("users/player");
+        let docs = profile.join("Documents");
+        std::fs::create_dir_all(&profile).unwrap();
+        super::ensure_documents(&drive).unwrap();
+        std::fs::write(docs.join("kept"), b"saved").unwrap();
+        super::ensure_documents(&drive).unwrap();
+        assert_eq!(std::fs::read(docs.join("kept")).unwrap(), b"saved");
+        std::fs::remove_dir_all(&docs).unwrap();
+        std::fs::write(&docs, b"occupied").unwrap();
+        super::ensure_documents(&drive).unwrap();
+        assert_eq!(std::fs::read(&docs).unwrap(), b"occupied");
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::remove_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(&outside, &profile).unwrap();
+        super::ensure_documents(&drive).unwrap();
+        assert!(!outside.join("Documents").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // spec: WINE-SES-1, WINE-SES-3, WINE-SYS-15
     #[test]
     fn prefix_serves_dxgi_with_gpu_and_removes_stale_links_without_gpu() {
         let root = std::env::temp_dir().join(format!("adv-prefix-omit-{}", std::process::id()));
@@ -2024,6 +2159,8 @@ mod link_tests {
             stdout: None,
         };
         let (_, drive) = super::prefix(&config).unwrap();
+        assert!(drive.join("users/Player/AppData/Local/Temp").is_dir());
+        assert!(drive.join("users/Player/Documents").is_dir());
         let system32 = drive.join("windows/system32");
         assert!(system32.join("ntdll.dll").symlink_metadata().is_ok());
         let dxgi = system32.join("dxgi.dll");

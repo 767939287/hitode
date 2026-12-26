@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { motionMs } from "../lib/reduced-motion";
   import { t } from "../lib/i18n.svelte";
   import { onMount, untrack } from "svelte";
+  import SubtitleHud from "../components/SubtitleHud.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import { appearance, prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
   import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
@@ -38,6 +40,7 @@
   } from "../lib/custom-frame";
   import { gamepad } from "../lib/gamepad.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
+  import { segGlide } from "../lib/seg-glide";
   import GuestDialogs, { type GuestDialogSet } from "../components/GuestDialogs.svelte";
   import GuestMenuSheet, { type GuestMenu } from "../components/GuestMenu.svelte";
   import {
@@ -46,6 +49,7 @@
     keyProfiles,
     setGameKeyProfile,
   } from "../lib/key-layouts.svelte";
+  import { textLang } from "../lib/text-lang";
 
   /**
    * The in-game overlay. The native game view is under this transparent page;
@@ -62,7 +66,9 @@
 
   const game = $derived(library.get(gameId));
 
-  type View = "closed" | "menu" | "gamepad" | "radial" | "confirm";
+  type View = "closed" | "menu" | "gamepad" | "radial" | "subtitles" | "confirm";
+  let subtitleParent = $state<"closed" | "menu">("closed");
+  let subtitles: SubtitleHud;
   let view = $state<View>(untrack(() => runs.takePauseAfterReport(gameId)) ? "menu" : "closed");
   let gamepadPicking = $state(false);
   let radialPicking = $state(false);
@@ -178,6 +184,7 @@
   /** Milliseconds between the presents of the last second, for the phone HUD. */
   let frames = $state<number[]>([]);
   let hudMini = $state(false);
+  let hudHeight = $state(0);
   $effect(() => {
     if (!gameView || !fps) return;
     const hud = phone;
@@ -407,12 +414,31 @@
     if (view === "menu") void gamepad.checkBattery();
   });
 
+  /** The menu comes and goes in one piece; its panel slides or shrinks by `--away`. */
+  function pauseLayer(_node: Element) {
+    return { duration: motionMs("base"), css: (t: number, u: number) => `opacity: ${t}; --away: ${u}` };
+  }
+
+  /** The menu moved on to another of its panels, which then has an entrance of its own. */
+  let switched = $state(false);
+  let lastView: View = "closed";
+  $effect.pre(() => {
+    if (view === lastView) return;
+    switched = view !== "closed" && lastView !== "closed";
+    lastView = view;
+  });
+
   function openMenu(side?: DrawerSide) {
     drawerSide = side ?? preferredSide;
     textBar = false;
     editingKeys = false;
     editingFrame = false;
     view = "menu";
+  }
+
+  function openSubtitles() {
+    subtitleParent = view === "menu" ? "menu" : "closed";
+    view = "subtitles";
   }
 
   function openKeyEditor() {
@@ -442,6 +468,9 @@
     else if (editingKeys) editingKeys = false;
     else if (editingFrame) editingFrame = false;
     else if (forceAsk) forceAsk = false;
+    else if (view === "subtitles") {
+      if (subtitles.finishEditing()) view = subtitleParent;
+    }
     else if (view === "confirm") view = "menu";
     else if (view === "gamepad" || view === "radial") view = "menu";
     else if (view === "menu") view = "closed";
@@ -652,6 +681,7 @@
   });
 
   function openTextBar() {
+    if (view === "subtitles" && !subtitles.finishEditing()) return;
     view = "closed";
     editingKeys = false;
     editingFrame = false;
@@ -780,7 +810,7 @@
     </div>
   {:else if fps && phone && effectiveLayout}
     {@const g = effectiveLayout.game}
-    <button class="hud mono fade" style="left: {g.x + 10}px; top: {g.y + 10}px" class:mini={hudMini}
+    <button class="hud mono fade" style="left: {g.x + 10}px; top: {g.y + 10}px" class:mini={hudMini} bind:clientHeight={hudHeight}
       aria-label={t("性能")} onclick={() => (hudMini = !hudMini)} {@attach region}>
       {#if hudMini}
         {frameStats.fps.toFixed(1)}
@@ -823,14 +853,15 @@
   {/if}
 
   {#if view !== "closed"}
-    <div class="scrim fade" {@attach modal}>
+    <div class="scrim" transition:pauseLayer {@attach modal}>
       {#if view === "menu"}
         <div
           class="panel"
           class:floatingMenu
+          class:pause={!phone && !floatingMenu}
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -839,7 +870,7 @@
         >
           <div class="head">
             <div class="title">
-              <h2 id="pz-title" lang="ja">{game?.title ?? t("游戏")}</h2>
+              <h2 id="pz-title" lang={textLang(game?.title ?? t("游戏"))}>{game?.title ?? t("游戏")}</h2>
               <div class="sub">{t("本次")} {sessionMinutes} {t("分钟")}</div>
             </div>
             {#if !phone && !floatingMenu}
@@ -900,6 +931,10 @@
               <button class="atile" aria-label={t("快捷轮盘")} onclick={() => (view = "radial")}>
                 <Icon name="radial" size={15} />
                 <span>{t(floating ? "轮盘" : "快捷轮盘")}</span>
+              </button>
+              <button class="atile" aria-label={t("字幕与翻译")} onclick={openSubtitles}>
+                <Icon name="captions" size={15} />
+                <span>{t("字幕")}</span>
               </button>
               <button class="atile" onclick={() => void takeScreenshot()}>
                 <Icon name="camera" size={15} />
@@ -986,7 +1021,7 @@
             <div class="rows">
               <div class="prow">
                 <span>{t("画面")}</span>
-                <div class="seg" class:compact={scales.length > 3} role="group" aria-label={t("画面")}>
+                <div class="seg" {@attach segGlide} class:compact={scales.length > 3} role="group" aria-label={t("画面")}>
                   {#each scales as o (o.value)}
                     <button class:on={scale === o.value} aria-pressed={scale === o.value} onclick={() => pickScale(o.value)}>{o.label}</button>
                   {/each}
@@ -994,7 +1029,7 @@
               </div>
               <div class="prow">
                 <span>{t("快进键")}</span>
-                <div class="seg" role="group" aria-label={t("快进键")}>
+                <div class="seg" {@attach segGlide} role="group" aria-label={t("快进键")}>
                   {#each fastForwards as o (o.value)}
                     <button class:on={ff === o.value} aria-pressed={ff === o.value} onclick={() => pickFf(o.value)}>{o.label}</button>
                   {/each}
@@ -1087,6 +1122,10 @@
                 <span>{t("快捷轮盘…")}</span>
                 <span class="end"><Icon name="radial" /></span>
               </button>
+              <button class="qrow" onclick={openSubtitles}>
+                <span>{t("字幕与翻译")}</span>
+                <span class="end"><Icon name="captions" /></span>
+              </button>
               <button class="qrow" onclick={openTextBar}>
                 <span>{t("输入文字…")}</span>
                 <span class="end"><Icon name="keyboard" /></span>
@@ -1118,8 +1157,8 @@
         <div
           class="panel gamepad controller"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -1150,8 +1189,8 @@
         <div
           class="panel gamepad radial"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -1175,12 +1214,12 @@
             <RadialEditor {gameId} onpickingchange={(v) => (radialPicking = v)} />
           </div>
         </div>
-      {:else}
+      {:else if view === "confirm"}
         <div
           class="panel confirm"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="alertdialog"
@@ -1234,6 +1273,7 @@
         profile={activeProfile}
         layout={effectiveLayout}
         editing={false}
+        onsubtitle={action => subtitles.shortcut(action)}
         latchCtrl={ff === "toggle"}
         onmenu={() => openMenu()}
         onkeyboard={openTextBar}
@@ -1259,6 +1299,21 @@
     </button>
   {/if}
 
+  <SubtitleHud
+    bind:this={subtitles}
+    {gameId}
+    {game}
+    codepage={game?.codepage ?? 932}
+    panel={view === "subtitles"}
+    playing={view === "closed" && !textBar && !editingKeys && !editingFrame && !dialogSet.dialogs.length && !stopping}
+    compact={phone && !touchHidden && prefs.touchControls}
+    frame={effectiveLayout?.game}
+    inset={fps && phone && effectiveLayout ? hudHeight + 18 : fps || damageRatios ? 44 : 0}
+    onopen={openSubtitles}
+    onback={subtitleParent === "menu" ? dismissLayer : undefined}
+    onresume={() => (view = "closed")}
+  />
+
   {#if gameView}
     <QuickRadial
       {gameId}
@@ -1277,6 +1332,7 @@
       onkeyboard={openTextBar}
       onhide={toggleHideControls}
       onscreenshot={() => void takeScreenshot()}
+      onsubtitle={action => subtitles.shortcut(action)}
     />
   {/if}
 
@@ -1519,7 +1575,10 @@
     place-items: center;
     background: rgba(0, 0, 0, 0.55);
   }
+  /* While leaving, stay above the controls that come back. */
+  .scrim:global([inert]) { z-index: 1; }
   .panel {
+    scale: calc(1 - var(--away, 0) * 0.03);
     width: 320px;
     box-sizing: border-box;
     border-radius: 16px;
@@ -1533,6 +1592,14 @@
     font-size: 15px;
     line-height: 1.4;
     font-weight: 600;
+  }
+  .game:not(.phone) .pause {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 32px);
+  }
+  .pause .middle {
+    overflow-y: auto;
   }
   .title {
     display: flex;
@@ -1627,6 +1694,7 @@
     outline-offset: 2px;
   }
   .seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 9px;
@@ -1635,6 +1703,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     height: 28px;
     padding: 0 10px;
@@ -1648,9 +1718,16 @@
     color: var(--fg);
   }
   .seg button.on {
-    background: var(--seg-on);
     color: var(--fg);
     font-weight: 500;
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
   }
   .sw {
@@ -1663,7 +1740,7 @@
     border-radius: 12px;
     background: var(--off);
     cursor: pointer;
-    transition: background 0.15s ease;
+    transition: background var(--motion-fast) ease;
   }
   .sw::after {
     content: "";
@@ -1675,7 +1752,7 @@
     border-radius: 9px;
     background: var(--knob);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .sw.on {
     background: var(--accent-fill);
@@ -1822,7 +1899,7 @@
     color: var(--fg2);
     font-size: 12px;
     cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
   }
   .disc-chip:hover:not(:disabled) {
     background: var(--sel);
@@ -2095,7 +2172,7 @@
     outline-offset: 2px;
   }
   .pop {
-    animation: pop 0.18s ease;
+    animation: pop var(--motion-base) ease;
   }
   @keyframes pop {
     from {
@@ -2108,7 +2185,7 @@
     }
   }
   .fade {
-    animation: fade 0.18s ease;
+    animation: fade var(--motion-base) ease;
   }
   @keyframes fade {
     from {
@@ -2124,6 +2201,8 @@
   }
   .phone .panel {
     --panel-w: 300px;
+    scale: none;
+    translate: calc(var(--away, 0) * 32px);
     position: absolute;
     top: 0;
     right: 0;
@@ -2138,6 +2217,7 @@
     box-shadow: -16px 0 48px rgba(0, 0, 0, 0.45);
   }
   .phone .panel.left {
+    translate: calc(var(--away, 0) * -32px);
     left: 0;
     right: auto;
     width: min(100%, calc(var(--panel-w) + max(var(--safe-left), var(--drawer-inset, 0px))));
@@ -2245,7 +2325,7 @@
     text-overflow: ellipsis;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
   }
   .tchip:active {
     background: var(--sel);
@@ -2364,6 +2444,9 @@
     box-shadow: none;
     border-radius: 0;
   }
+  .panel.floatingMenu::-webkit-scrollbar {
+    display: none;
+  }
   .floatingMenu .head {
     padding: 24px 28px 8px;
     background: var(--panel);
@@ -2480,6 +2563,9 @@
     min-height: 0;
     overflow-y: auto;
     scrollbar-width: none;
+  }
+  .phone .middle::-webkit-scrollbar {
+    display: none;
   }
   .phone .rows {
     padding: 0 16px 6px;
@@ -2878,7 +2964,7 @@
     place-items: center;
     padding-right: 4px;
     box-sizing: border-box;
-    animation: back 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: back 0.5s var(--ease-enter);
   }
   .back.right {
     left: auto;
@@ -2886,7 +2972,7 @@
     border-radius: 38px 0 0 38px;
     padding-right: 0;
     padding-left: 4px;
-    animation: back-right 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: back-right 0.5s var(--ease-enter);
   }
   .back.right :global(svg) {
     transform: rotate(180deg);
@@ -2908,10 +2994,10 @@
     }
   }
   .slide {
-    animation: slide 0.2s ease;
+    animation: slide var(--motion-base) ease;
   }
   .slide.left {
-    animation: slide-left 0.2s ease;
+    animation: slide-left var(--motion-base) ease;
   }
   @keyframes slide {
     from {

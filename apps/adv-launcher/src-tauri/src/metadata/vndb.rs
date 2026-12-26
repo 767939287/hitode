@@ -12,7 +12,7 @@ use std::{
 };
 use tauri::Manager;
 
-mod medium;
+use super::medium;
 
 const PREVIEW_FIELDS: &str =
     "title,alttitle,aliases,released,description,developers.name,image.thumbnail,image.sexual";
@@ -27,7 +27,7 @@ pub enum CoverQuality {
 }
 
 impl CoverQuality {
-    fn lookup(self) -> Lookup {
+    pub(crate) fn lookup(self) -> Lookup {
         if self == Self::Low {
             Lookup::Preview
         } else {
@@ -40,7 +40,7 @@ impl CoverQuality {
     }
 
     // A JPEG under the file limit can still expand into a huge RGBA buffer.
-    fn check_dimensions(self, size: imagesize::ImageSize) -> Result<(), String> {
+    pub(super) fn check_dimensions(self, size: imagesize::ImageSize) -> Result<(), String> {
         let max_pixels = if self != Self::Low {
             16_000_000
         } else {
@@ -48,13 +48,13 @@ impl CoverQuality {
         };
         let (w, h) = (size.width, size.height);
         if w == 0 || h == 0 || w.max(h) > 8192 || w.saturating_mul(h) > max_pixels {
-            return Err("VNDB cover dimensions are too large".into());
+            return Err("Cover dimensions are too large".into());
         }
         Ok(())
     }
 }
 
-enum Lookup {
+pub(crate) enum Lookup {
     Preview,
     Link,
 }
@@ -68,7 +68,29 @@ impl Lookup {
     }
 }
 
-static NEXT_REQUEST: Mutex<Option<Instant>> = Mutex::new(None);
+/// Spaces out the requests to one service.
+pub(crate) struct Pace {
+    next: Mutex<Option<Instant>>,
+    gap: Duration,
+}
+
+impl Pace {
+    pub(crate) const fn new(milliseconds: u64) -> Self {
+        Self {
+            next: Mutex::new(None),
+            gap: Duration::from_millis(milliseconds),
+        }
+    }
+
+    pub(crate) fn wait(&self) {
+        let mut next = self.next.lock().unwrap();
+        if let Some(delay) = next.and_then(|at| at.checked_duration_since(Instant::now())) {
+            std::thread::sleep(delay);
+        }
+        *next = Some(Instant::now() + self.gap);
+    }
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Developer {
     pub name: String,
@@ -83,15 +105,17 @@ pub struct Image {
 }
 
 impl Image {
+    /// Fetches the image from its source's own `host`, the original first.
     fn cache<T>(
         &self,
+        host: &str,
         quality: CoverQuality,
         mut fetch: impl FnMut(reqwest::Url, CoverQuality) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut attempt = |source: &str, tier| {
             let url = reqwest::Url::parse(source).map_err(|e| e.to_string())?;
-            if url.scheme() != "https" || url.host_str() != Some("t.vndb.org") {
-                return Err("Unexpected VNDB image host".into());
+            if url.scheme() != "https" || url.host_str() != Some(host) {
+                return Err("Unexpected cover host".into());
             }
             fetch(url, tier)
         };
@@ -102,9 +126,16 @@ impl Image {
         {
             return Ok(name);
         }
-        attempt(&self.thumbnail, CoverQuality::Low)
+        let thumb_tier = if self.url.is_none() {
+            quality
+        } else {
+            CoverQuality::Low
+        };
+        attempt(&self.thumbnail, thumb_tier)
     }
 }
+
+pub(crate) const IMAGE_HOST: &str = "t.vndb.org";
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Novel {
@@ -125,7 +156,7 @@ pub struct Results {
     pub more: bool,
 }
 
-fn identifier(value: &str) -> Result<Option<String>, String> {
+pub(crate) fn identifier(value: &str) -> Result<Option<String>, String> {
     let value = value.trim();
     let valid = |s: &str| {
         s.strip_prefix('v').is_some_and(|n| {
@@ -156,7 +187,7 @@ fn identifier(value: &str) -> Result<Option<String>, String> {
 }
 // The blocking client owns the connection pool and Android certificate
 // store. Only initialization is serialized. No lock is held for a request.
-fn vndb_client() -> Result<Client, String> {
+pub(crate) fn shared_client() -> Result<Client, String> {
     static SHARED: Mutex<Option<Client>> = Mutex::new(None);
     let mut shared = SHARED.lock().unwrap();
     if let Some(client) = shared.as_ref() {
@@ -215,7 +246,7 @@ pub(crate) fn system_certificates() -> Result<Vec<reqwest::Certificate>, String>
     }
     Err("No system certificates are available".into())
 }
-fn lookup(query: &str, page: u32, purpose: Lookup) -> Result<Results, String> {
+pub(crate) fn lookup(query: &str, page: u32, purpose: Lookup) -> Result<Results, String> {
     let query = query.trim();
     if query.is_empty() || query.chars().count() > 200 || page == 0 {
         return Err("Enter a name, VNDB ID or visual novel link (up to 200 characters)".into());
@@ -226,25 +257,45 @@ fn lookup(query: &str, page: u32, purpose: Lookup) -> Result<Results, String> {
     kana("vn", &body)
 }
 
-fn kana<T: serde::de::DeserializeOwned>(
+pub(crate) fn kana<T: serde::de::DeserializeOwned>(
     endpoint: &str,
     body: &serde_json::Value,
 ) -> Result<T, String> {
-    {
-        let mut next = NEXT_REQUEST.lock().unwrap();
-        if let Some(delay) = next.and_then(|at| at.checked_duration_since(Instant::now())) {
-            std::thread::sleep(delay);
-        }
-        *next = Some(Instant::now() + Duration::from_millis(1600));
-    }
-    let response = vndb_client()?
+    static PACE: Pace = Pace::new(1600);
+    PACE.wait();
+    let request = shared_client()?
         .post(format!("https://api.vndb.org/kana/{endpoint}"))
-        .timeout(Duration::from_secs(12))
-        .json(body)
-        .send()
-        .map_err(|e| e.to_string())?;
-    if response.status().as_u16() == 429 {
-        return Err("VNDB rate limit reached. Try again later.".into());
+        .json(body);
+    read_json(request, "VNDB")?.ok_or_else(|| "VNDB entry not found".into())
+}
+
+/// Tries again when no connection came about. The service has seen nothing of
+/// such a request, so it does not count twice against its limit.
+fn send(
+    request: reqwest::blocking::RequestBuilder,
+) -> reqwest::Result<reqwest::blocking::Response> {
+    for _ in 0..2 {
+        let Some(attempt) = request.try_clone() else {
+            break;
+        };
+        match attempt.send() {
+            Err(error) if error.is_connect() => {}
+            result => return result,
+        }
+    }
+    request.send()
+}
+
+/// Sends a metadata request; none when the service does not know the entry.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(
+    request: reqwest::blocking::RequestBuilder,
+    service: &str,
+) -> Result<Option<T>, String> {
+    let response = send(request.timeout(Duration::from_secs(12))).map_err(|e| e.to_string())?;
+    match response.status().as_u16() {
+        404 => return Ok(None),
+        429 => return Err(format!("{service} rate limit reached. Try again later.")),
+        _ => {}
     }
     let response = response.error_for_status().map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
@@ -253,13 +304,15 @@ fn kana<T: serde::de::DeserializeOwned>(
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > 4 * 1024 * 1024 {
-        return Err("VNDB response is too large".into());
+        return Err(format!("{service} response is too large"));
     }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 // Acquire the library only after network I/O, then keep it locked until the
 // new file has a reference so that concurrent storage cleanup cannot prune it.
-fn cache_cover<T>(
+pub(crate) fn cache_cover<T>(
     novel: &mut Novel,
     data_dir: &Path,
     quality: CoverQuality,
@@ -268,16 +321,27 @@ fn cache_cover<T>(
     let Some(image) = &novel.image else {
         return Ok(lock());
     };
-    let client = vndb_client()?;
-    let (guard, name) = image.cache(quality, |url, tier| {
+    let (guard, name) = store_cover(image, IMAGE_HOST, &novel.id, data_dir, quality, lock)?;
+    novel.cover = Some(name);
+    Ok(guard)
+}
+
+pub(crate) fn store_cover<T>(
+    image: &Image,
+    host: &str,
+    prefix: &str,
+    data_dir: &Path,
+    quality: CoverQuality,
+    lock: impl Fn() -> T,
+) -> Result<(T, String), String> {
+    let client = shared_client()?;
+    image.cache(host, quality, |url, tier| {
         let (mime, bytes) = download_cover(&client, url, tier)?;
         let guard = lock();
         let name =
-            crate::covers::store(data_dir, &novel.id, &mime, &bytes).map_err(|e| e.to_string())?;
+            crate::covers::store(data_dir, prefix, &mime, &bytes).map_err(|e| e.to_string())?;
         Ok((guard, name))
-    })?;
-    novel.cover = Some(name);
-    Ok(guard)
+    })
 }
 
 fn download_cover(
@@ -285,17 +349,11 @@ fn download_cover(
     url: reqwest::Url,
     tier: CoverQuality,
 ) -> Result<(String, Vec<u8>), String> {
-    let response = client
-        .get(url)
-        .timeout(tier.timeout())
-        .send()
+    let response = send(client.get(url).timeout(tier.timeout()))
         .and_then(|r| r.error_for_status())
         .map_err(|e| e.to_string())?;
     if response.status() != reqwest::StatusCode::OK {
-        return Err(format!(
-            "Unexpected VNDB cover status: {}",
-            response.status()
-        ));
+        return Err(format!("Unexpected cover status: {}", response.status()));
     }
     let mime = response
         .headers()
@@ -307,7 +365,7 @@ fn download_cover(
         .unwrap()
         .to_owned();
     if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp") {
-        return Err("Unsupported VNDB cover format".into());
+        return Err("Unsupported cover format".into());
     }
     let length = response.content_length();
     let bytes = cover_body(response, length, &mime, tier)?;
@@ -326,7 +384,7 @@ fn cover_body(
 ) -> Result<Vec<u8>, String> {
     let limit = crate::covers::MAX_COVER_BYTES;
     if length.is_some_and(|n| n > limit as u64) {
-        return Err("VNDB cover is too large".into());
+        return Err("Cover is too large".into());
     }
     // Check the header before pulling the rest over a slow connection.
     // Some JPEGs place their dimensions after a large metadata segment.
@@ -344,10 +402,10 @@ fn cover_body(
     reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     crate::covers::validate(mime, &bytes)?;
     if bytes.len() > limit {
-        return Err("VNDB cover is too large".into());
+        return Err("Cover is too large".into());
     }
     if size.is_none() {
-        tier.check_dimensions(imagesize::blob_size(&bytes).map_err(|_| "Invalid VNDB cover")?)?;
+        tier.check_dimensions(imagesize::blob_size(&bytes).map_err(|_| "Invalid cover")?)?;
     }
     Ok(bytes)
 }
@@ -399,6 +457,10 @@ impl Releases {
             for item in release.images {
                 if !matches!(item.kind.as_str(), "pkgfront" | "dig")
                     || item.vn.as_deref().is_some_and(|id| id != vn)
+                    || (item.dims[0] > 0
+                        && item.dims[1] > 0
+                        && (item.dims[0].max(item.dims[1]) < 600
+                            || item.dims[0].min(item.dims[1]) < 400))
                     || !seen.insert(item.id.clone())
                 {
                     continue;
@@ -443,9 +505,82 @@ fn releases(vn: &str, page: u32, release: Option<&str>) -> Result<CoverPage, Str
     Ok(data.covers(vn))
 }
 
+#[derive(Deserialize)]
+struct ScreenshotResult {
+    results: Vec<ScreenshotEntry>,
+}
+
+#[derive(Deserialize)]
+struct ScreenshotEntry {
+    title: String,
+    #[serde(default)]
+    screenshots: Vec<VndbScreenshot>,
+}
+
+#[derive(Deserialize)]
+struct VndbScreenshot {
+    id: String,
+    dims: [u32; 2],
+    #[serde(default)]
+    release: Option<ScreenshotRelease>,
+    #[serde(flatten)]
+    image: Image,
+}
+
+#[derive(Deserialize)]
+struct ScreenshotRelease {
+    title: String,
+}
+
+fn screenshots(vn: &str, with_url: bool) -> Result<Vec<CoverOption>, String> {
+    if identifier(vn)?.as_deref() != Some(vn) {
+        return Err("Select a VNDB entry".into());
+    }
+    let mut fields =
+        "title,screenshots.id,screenshots.dims,screenshots.thumbnail,screenshots.sexual,screenshots.release.title"
+            .to_string();
+    if with_url {
+        fields.push_str(",screenshots.url");
+    }
+    let data: ScreenshotResult = kana(
+        "vn",
+        &json!({"filters": ["id", "=", vn], "fields": fields, "results": 1}),
+    )?;
+    let Some(entry) = data.results.into_iter().next() else {
+        return Ok(Vec::new());
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in entry.screenshots {
+        if item.dims[0] < 800 || item.dims[1] < 450 || !seen.insert(item.id.clone()) {
+            continue;
+        }
+        out.push(CoverOption {
+            release: String::new(),
+            title: item
+                .release
+                .map(|r| r.title)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| entry.title.clone()),
+            id: item.id,
+            kind: "cg".into(),
+            dims: item.dims,
+            image: item.image,
+        });
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn vndb_covers(vn: String, page: u32) -> Result<CoverPage, String> {
     tauri::async_runtime::spawn_blocking(move || releases(&vn, page, None))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn vndb_screenshots(vn: String) -> Result<Vec<CoverOption>, String> {
+    tauri::async_runtime::spawn_blocking(move || screenshots(&vn, false))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -455,13 +590,19 @@ pub async fn vndb_covers(vn: String, page: u32) -> Result<CoverPage, String> {
 fn source(
     vn: &str,
     release: Option<&str>,
+    screenshot: Option<&str>,
     thumbnail: &str,
     quality: CoverQuality,
 ) -> Result<String, String> {
     if identifier(vn)?.as_deref() != Some(vn) {
         return Err("Select a VNDB entry".into());
     }
-    let image = if let Some(id) = release {
+    let image = if let Some(sid) = screenshot {
+        screenshots(vn, true)?
+            .into_iter()
+            .find(|c| c.id == sid && c.image.thumbnail == thumbnail)
+            .map(|c| c.image)
+    } else if let Some(id) = release {
         releases(vn, 1, Some(id))?
             .results
             .into_iter()
@@ -476,8 +617,19 @@ fn source(
             .filter(|image| image.thumbnail == thumbnail)
     }
     .ok_or("Cover changed. Reload the selection.")?;
-    let client = vndb_client()?;
-    let (mime, bytes) = image.cache(quality, |url, tier| download_cover(&client, url, tier))?;
+    cover_data(&image, IMAGE_HOST, quality)
+}
+
+/// The picture as a data URL, for the cover editor.
+pub(crate) fn cover_data(
+    image: &Image,
+    host: &str,
+    quality: CoverQuality,
+) -> Result<String, String> {
+    let client = shared_client()?;
+    let (mime, bytes) = image.cache(host, quality, |url, tier| {
+        download_cover(&client, url, tier)
+    })?;
     Ok(format!(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -486,7 +638,7 @@ fn source(
 
 // Wait before allocating a download buffer or occupying a blocking worker.
 // Keep the permit inside the worker even if navigation cancels the caller.
-async fn cover_job<T: Send + 'static>(
+pub(crate) async fn cover_job<T: Send + 'static>(
     quality: Option<CoverQuality>,
     job: impl FnOnce(CoverQuality) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -509,11 +661,18 @@ async fn cover_job<T: Send + 'static>(
 pub async fn vndb_cover_source(
     vn: String,
     release: Option<String>,
+    screenshot: Option<String>,
     thumbnail: String,
     quality: Option<CoverQuality>,
 ) -> Result<String, String> {
     cover_job(quality, move |quality| {
-        source(&vn, release.as_deref(), &thumbnail, quality)
+        source(
+            &vn,
+            release.as_deref(),
+            screenshot.as_deref(),
+            &thumbnail,
+            quality,
+        )
     })
     .await
 }
@@ -534,17 +693,48 @@ fn decode_cover(value: &str) -> Result<(&str, Vec<u8>), String> {
 }
 
 #[tauri::command]
-pub async fn cover_current(app: tauri::AppHandle, id: String) -> Result<String, String> {
+pub async fn cover_current(
+    app: tauri::AppHandle,
+    id: String,
+    slot: Option<String>,
+    url: Option<String>,
+) -> Result<String, String> {
+    let immersive = slot.as_deref() == Some("immersive");
     tauri::async_runtime::spawn_blocking(move || {
         let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
         let state = app.state::<Mutex<Library>>();
         let library = state.lock().unwrap();
         let game = &library.games[library.game(&id).map_err(|e| e.to_string())?];
-        let name = game
-            .custom_cover
-            .as_ref()
-            .or_else(|| game.vndb.as_ref()?.cover.as_ref())
-            .ok_or("Missing cover")?;
+        let requested = url
+            .as_deref()
+            .map(crate::covers::normalize_stored)
+            .filter(|candidate| {
+                game.custom_cover.as_deref() == Some(candidate.as_str())
+                    || game.immersive_cover.as_deref() == Some(candidate.as_str())
+                    || game.vndb.as_ref().and_then(|vn| vn.cover.as_deref())
+                        == Some(candidate.as_str())
+                    || game.works.iter().any(|work| {
+                        work.cover.as_deref() == Some(candidate.as_str())
+                            || work.banner.as_deref() == Some(candidate.as_str())
+                    })
+            });
+        let name = if let Some(exact) = requested.as_deref() {
+            exact
+        } else if immersive {
+            game.immersive_cover
+                .as_deref()
+                .or_else(|| game.works.iter().find_map(|work| work.banner.as_deref()))
+                .or(game.custom_cover.as_deref())
+                .or_else(|| game.vndb.as_ref()?.cover.as_deref())
+                .or_else(|| game.works.iter().find_map(|work| work.cover.as_deref()))
+                .ok_or("Missing cover")?
+        } else {
+            game.custom_cover
+                .as_deref()
+                .or_else(|| game.vndb.as_ref()?.cover.as_deref())
+                .or_else(|| game.works.iter().find_map(|work| work.cover.as_deref()))
+                .ok_or("Missing cover")?
+        };
         let (mime, bytes) = crate::covers::read_for_protocol(&dir, name).ok_or("Missing cover")?;
         drop(library);
         Ok(format!(
@@ -562,22 +752,27 @@ pub async fn cover_set(
     id: String,
     data: Option<String>,
     adult: bool,
+    slot: Option<String>,
 ) -> Result<LibraryGame, String> {
+    let immersive = slot.as_deref() == Some("immersive");
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Mutex<Library>>();
         let decoded = data.as_deref().map(decode_cover).transpose()?;
         let mut library = state.lock().unwrap();
         library.game(&id).map_err(|e| e.to_string())?;
+        let prefix = if immersive { "immersive" } else { "custom" };
         let name = if let Some((mime, bytes)) = decoded {
             let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-            Some(crate::covers::store(&dir, "custom", mime, &bytes).map_err(|e| e.to_string())?)
+            Some(crate::covers::store(&dir, prefix, mime, &bytes).map_err(|e| e.to_string())?)
         } else {
             None
         };
-        library
-            .set_custom_cover(&id, name, adult)
-            .map(present_game)
-            .map_err(|e| e.to_string())
+        let result = if immersive {
+            library.set_immersive_cover(&id, name, adult)
+        } else {
+            library.set_custom_cover(&id, name, adult)
+        };
+        result.map(present_game).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -680,21 +875,60 @@ pub async fn vndb_apply(
     })
     .await
 }
-#[tauri::command]
-pub fn vndb_unlink(
-    state: tauri::State<'_, Mutex<Library>>,
-    id: String,
-) -> Result<LibraryGame, String> {
-    state
-        .lock()
-        .unwrap()
-        .set_metadata(&id, None, None)
-        .map(present_game)
-        .map_err(|e| e.to_string())
+pub(super) fn characters(id: &str) -> Result<Vec<super::Character>, String> {
+    let data: serde_json::Value = kana(
+        "character",
+        &json!({
+            "filters": ["vn", "=", ["id", "=", id]],
+            "fields": "original,name,gender",
+            "results": 100
+        }),
+    )?;
+    let cast = data["results"].as_array().ok_or("Invalid VNDB roster")?;
+    Ok(cast
+        .iter()
+        .filter_map(|entry| {
+            let original = entry["original"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let name = entry["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            if original == name {
+                return None;
+            }
+            super::Character::pair(original, name, entry["gender"][0].as_str())
+        })
+        .collect())
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_is_sent_again_only_without_a_connection() {
+        use std::io::Write;
+        let client = Client::builder().no_proxy().build().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            // A service that fails after it was reached is asked once.
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            stream
+                .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            drop(stream);
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err());
+        });
+        assert_eq!(send(client.get(&url)).unwrap().status(), 503);
+        server.join().unwrap();
+        assert!(send(client.get(&url)).unwrap_err().is_connect());
+    }
 
     // spec: HOST-VNDB-1
     #[test]
@@ -755,17 +989,17 @@ mod tests {
             thumbnail: "https://t.vndb.org/cv.t/small.jpg".into(),
             ..Default::default()
         };
-        let cached = image.cache::<String>(CoverQuality::High, |url, _| {
+        let cached = image.cache::<String>(IMAGE_HOST, CoverQuality::High, |url, _| {
             assert_eq!(url.path(), "/cv/full.jpg");
             Ok("full.jpg".into())
         });
         assert_eq!(cached.unwrap(), "full.jpg");
 
         let mut attempts = Vec::new();
-        let cached = image.cache::<String>(CoverQuality::High, |url, _| {
+        let cached = image.cache::<String>(IMAGE_HOST, CoverQuality::High, |url, _| {
             attempts.push(url.path().to_owned());
             if attempts.len() == 1 {
-                return Err("VNDB cover is too large".into());
+                return Err("Cover is too large".into());
             }
             Ok("small.jpg".into())
         });
@@ -773,7 +1007,7 @@ mod tests {
         assert_eq!(cached.unwrap(), "small.jpg");
         assert!(
             image
-                .cache::<String>(CoverQuality::High, |_, _| Err("offline".into()))
+                .cache::<String>(IMAGE_HOST, CoverQuality::High, |_, _| Err("offline".into()))
                 .is_err()
         );
     }
@@ -795,7 +1029,7 @@ mod tests {
                 ..Default::default()
             };
             let mut attempts = 0;
-            let cached = image.cache(CoverQuality::High, |source, _| {
+            let cached = image.cache(IMAGE_HOST, CoverQuality::High, |source, _| {
                 attempts += 1;
                 assert_eq!(source.as_str(), thumbnail);
                 Err::<String, String>("offline".into())
@@ -825,7 +1059,7 @@ mod tests {
             );
             let mut calls = Vec::new();
             image
-                .cache(tier, |url, policy| {
+                .cache(IMAGE_HOST, tier, |url, policy| {
                     calls.push((url.path().to_owned(), policy));
                     if policy == CoverQuality::Medium {
                         return Err("original over budget".into());

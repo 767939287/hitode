@@ -23,10 +23,11 @@ sha2 = "0.10.9"
 
 [dependencies]
 adv-codepage.workspace = true
+adv-display = { path = "../../../crates/adv-display" }
 adv-gpu = { path = "../../../crates/adv-gpu" }
 adv-report = { path = "../../../crates/adv-report" }
 getrandom = "0.3"
-reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls", "socks"] }
 base64 = "0.23"
 image-webp = "0.2.5"
 jpeg-decoder = { version = "0.3.2", default-features = false }
@@ -34,6 +35,7 @@ jpeg-encoder = "0.6.1"
 png = "0.18.1"
 imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
 sha2 = "0.10.9"
+miniz_oxide = "0.9"
 fontdb = { version = "0.24", default-features = false, features = ["fs"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 tauri = { version = "=2.12.3", features = ["macos-private-api"] }
@@ -73,6 +75,10 @@ jni = "0.21.1"
 libc = "0.2"
 ndk-sys = "0.6"
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+core-foundation = "0.10"
+security-framework-sys = "2.17"
+
 [target.'cfg(target_os = "ios")'.dependencies]
 # Video needs the static iOS FFmpeg from `tools/macos/build.py --ios`; build.rs
 # bundles it into the staticlib that Xcode links.
@@ -83,7 +89,7 @@ objc2 = "0.6.4"
 block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSNotification", "NSOperation", "NSString", "NSTimer", "block2"] }
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "UIApplication", "UIFeedbackGenerator", "UIResponder", "UISelectionFeedbackGenerator", "UIView", "objc2-core-foundation"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "UIAction", "UIApplication", "UIImage", "UIMenu", "UIMenuBuilder", "UIMenuElement", "UIMenuSystem", "UIFeedbackGenerator", "UIResponder", "UISelectionFeedbackGenerator", "UIView", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 adv-shell = { path = "../../../crates/adv-shell", features = ["media"] }

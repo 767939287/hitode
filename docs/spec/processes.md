@@ -84,6 +84,10 @@ An external delivery or a due deadline MUST close computation admission, includi
 When a queued notification wakes the first competing context, the owner arms
 normal preemption without handing off the notifier's turn. The waiter keeps its
 wake preference. Explicit lock handoffs still take precedence.
+Thread alerts pending before a waiter resumes coalesce. When an alert with
+a null wait address wakes the first competitor, the notifier may finish
+one more host call before returning to normal selection. An earlier
+deadline, block or explicit handoff still ends the turn (`NT-PROC-2`).
 
 ### PROC-MACH-6 Audio callbacks
 
@@ -144,6 +148,18 @@ Clock reads are clock system calls and services, RDTSC, and loads from the const
 **Rule**: As an alternative to PROC-CLOCK-5, repeated intervals containing only clock reads, empty message peeks and yields MAY wait before 64 repetitions. Every ready context MUST run during the round, with unchanged execution-delivery and object generations. New work or wake-source changes MUST invalidate this proof, preserving clock-tick deadlines and retained wakeups.
 While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-5's full repeated-interval proof.
 **Verification**: Test
+
+### PROC-CLOCK-8 Unpaced musica frames
+
+**Rule**: In musica sessions, the first yield after a DirectDraw frame MUST wait for its next refresh, even when pixels match.
+It MUST NOT wait for a missed refresh, without a display clock, or with input held.
+Between frames, when all ready contexts yield in empty peeks, the session MAY rest until refresh or earlier delivery.
+**Verification**: Test
+
+The engine has `scr.paz` and `sys.paz` beside its program. Child processes inherit the choice.
+The submitting thread yields through `NtYieldExecution` or a zero delay.
+Between frames the peek wait keeps contexts ready and respects earlier deadlines and wakeups.
+Held input disables pacing. Time skipping retains the full repeated-interval requirement.
 
 ## Isolation
 

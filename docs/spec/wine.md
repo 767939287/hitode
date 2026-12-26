@@ -1,10 +1,8 @@
 # Wine userland
 
 ID prefix: WINE
-ID prefix: SRV
-ID prefix: NT
 
-This spec covers the Wine userland stack. `adv-wineserver` runs Wine's server inside the host process. `adv-nt` takes the place of Wine's `ntdll.so` under Wine's own Windows DLLs. `adv-unix` runs Wine's other Unix libraries, such as `win32u.so`, as guest code. [README.md](README.md) explains the format. Native bodies and static codec kernels are in [wine-native.md](wine-native.md).
+This spec covers the Wine userland stack. `adv-wineserver` runs Wine's server inside the host process. `adv-nt` takes the place of Wine's `ntdll.so` under Wine's own Windows DLLs. `adv-unix` runs Wine's other Unix libraries, such as `win32u.so`, as guest code. [README.md](README.md) explains the format. The server's channels, event loop and object waits are in [wine-server.md](wine-server.md), and the NT services in [wine-nt.md](wine-nt.md). Native bodies and static codec kernels are in [wine-native.md](wine-native.md).
 
 ## Sources
 
@@ -62,57 +60,6 @@ Current Windows, like Clang-built Wine, fills the slack with `0xcc`. Older Windo
 
 **Rule**: The server MUST NOT map host memory executable. A mapping it requests with execute access MUST be granted readable without it.
 **Verification**: Test
-
-## Server channels
-
-### SRV-CHAN-1 Memory channels
-
-**Rule**: Request, reply and wait pipe bytes MUST travel through shared memory without channel read or write system calls.
-Registered descriptors MUST retain pipe read, close and readiness behavior across descriptor transfers and reuse.
-Wake delivery MUST visit only threads whose wait queues received bytes.
-**Verification**: Test
-
-## Server event loop
-
-### SRV-EVENT-1 Incremental server events
-
-**Rule**: The server MUST use kqueue on Apple targets and epoll on Android, keeping channel registrations outside the kernel.
-Event waits MUST merge queue readiness with kernel events using zero kernel timeouts and yield to the runtime when nothing is ready.
-Channel registrations MUST preserve event data, enablement and close behavior.
-**Verification**: Test
-
-### SRV-EVENT-2 Resume only for server input
-
-**Rule**: Waiting servers MUST resume only for changed channel input, an expired deadline, kernel readiness, or an immediate continuation.
-Kernel readiness MUST wake the session and gate zero-timeout kernel queries without delaying ready descriptors.
-Descriptors that remain ready MUST remain observable on later steps.
-**Verification**: Test
-**Basis**: Wine 11 `server/fd.c`; WINE-THR-1
-
-## Server synchronization
-
-### SRV-SYNC-1 In-process object operations
-
-**Rule**: Synchronization operations MUST preserve Wine 11's object state, access checks, return values, and fallback behavior.
-**Verification**: Test
-**Basis**: Wine 11 `dlls/ntdll/unix/sync.c`; Linux `Documentation/userspace-api/ntsync.rst`
-
-### SRV-SYNC-2 Atomic machine waits
-
-**Rule**: Pending device waits MUST park guest contexts in the machine. Wait-all MUST acquire every object atomically. Pulsing an event MUST satisfy eligible registered waiters before resetting it.
-**Verification**: Test
-**Basis**: WINE-THR-1, WINE-THR-2
-
-### SRV-SYNC-3 Descriptor ownership
-
-**Rule**: Device objects MUST survive descriptor transfer and pending waits until their last reference closes. Closing a handle MUST invalidate its synchronization cache entry. Other descriptors and paths MUST retain libc behavior.
-**Verification**: Test
-
-### SRV-SYNC-4 Every event signaller
-
-**Rule**: Every host path that sets or resets an event, including file I/O completion, MUST use its in-process sync first. The server asserts on event operations for those objects.
-**Verification**: Test
-**Basis**: Wine 11 `server/event.c`
 
 ## System calls
 
@@ -232,143 +179,6 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 **Rule**: The loader MUST search for the byte-widened static import first. After a miss, it MUST retry a different losslessly decoded basename for double-byte ANSI code pages. A failed retry MUST preserve the original error, and single-byte code pages are outside the scope of this retry.
 **Verification**: Test
 
-### NT-SOCK-1 Wine socket I/O
-
-**Rule**: The NT platform MUST transfer Winsock stream and datagram payloads between guest buffers and server-owned sockets. It MUST preserve receive addresses, byte counts, readiness and asynchronous completion.
-**Verification**: Test
-**Basis**: Wine 11 `dlls/ntdll/unix/socket.c`.
-
-The NT platform serves the Wine AFD send, receive and available-byte queries. The
-server retains ownership of the sockets, readiness queues and completion state.
-
-## NT files
-
-NT services follow Wine 11.0's argument checks, server requests and status codes.
-
-### NT-FILE-1 File descriptor operations
-
-**Rule**: File flushing, deletion, mailslot creation and queries, and scatter/gather I/O MUST follow Wine 11's checks, statuses, server requests, and side effects.
-**Verification**: Test
-
-### NT-FILE-2 File waits and cancellation
-
-**Rule**: File locks, directory notifications, and I/O cancellation MUST follow Wine 11. Their waits MUST use the machine's scheduler.
-**Verification**: Test
-
-### NT-FILE-3 Device controls
-
-**Rule**: Disk-family device controls MUST return Wine's results without host disk devices. Other device controls MUST reach the server.
-**Verification**: Test
-
-### NT-FILE-4 File stubs
-
-**Rule**: `NtQueryEaFile`, `NtSetEaFile`, and `NtSetVolumeInformationFile` MUST preserve Wine 11's stub checks, statuses, and side effects.
-**Verification**: Review — the probe omits Wine's stubs.
-
-### NT-FILE-5 Replaced files
-
-**Rule**: A name that resolves to a replaced file's host identity MUST open its replacement, whatever path reaches it. Names reported to the guest MUST remain the original's.
-**Verification**: Test
-
-### NT-FILE-6 Passive write journal
-
-**Rule**: When attached to a session, `adv_nt::journal` MUST passively record file writes, creations, renames, deletions, writable section mappings and persistent registry updates. Recording MUST NOT alter guest I/O semantics, status codes or file positions. Path retention MUST remain bounded by collapsing overflow writes to their parent directories.
-**Verification**: Test
-
-## NT security
-
-### NT-SEC-1 Tokens and privileges
-
-**Rule**: Token creation, opening, filtering, privilege adjustment, privilege checks, and default DACL updates MUST match Wine 11.0's server requests and results. Token users MUST remain guest identities independent of host names and users.
-**Verification**: Test
-
-### NT-SEC-2 Security descriptors and access
-
-**Rule**: Access checks and object security queries and updates MUST preserve Wine 11.0's descriptor conversion, length checks, statuses, and server effects.
-**Verification**: Test
-
-### NT-SEC-3 Object identity and lifetime
-
-**Rule**: Object comparison and reserve allocation MUST use Wine 11.0's server requests. Permanent and temporary objects MUST send `set_object_permanence` and retain the server's lifetime behavior.
-**Verification**: Test
-
-### NT-SEC-4 Security stubs
-
-**Rule**: Security calls stubbed by Wine 11.0 MUST preserve its fixed statuses and output writes.
-**Verification**: Test
-
-The token integrity query returns Wine's fixed high mandatory label.
-
-## NT registry, processes and jobs
-
-### NT-PROC-1 Registry hive operations
-
-**Rule**: Registry rename, transacted opens, and hive operations MUST follow Wine's argument checks and server requests. Hive files MUST use the guest's file handles.
-**Verification**: Test
-
-### NT-PROC-2 Process and thread operations
-
-**Rule**: Process enumeration, session queries, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
-**Verification**: Test
-
-When importing extended x86 context registers, reserved x87 control-word bits
-are ignored. The supported fields restore without changing the current reserved bits.
-
-### NT-PROC-4 Thread creation at capacity
-
-**Rule**: Live thread slots MUST fit inside the concurrent context limit, using the reserved TEB area first and guest arena blocks beyond it. Exhausting the limit MUST return `STATUS_NO_MEMORY` without creating a server thread. Failed thread creation MUST release any thread resources it acquired.
-**Verification**: Test
-
-> Note: The macOS (windowed and headless), iOS and Android launchers raise their soft descriptor limit to cover the server's thread pipes. The target is 8192, capped by the inherited hard limit.
-
-### NT-PROC-3 Jobs and completions
-
-**Rule**: Job membership, information, termination, and completion calls MUST use Wine's checks and server requests. Terminating the current process's job MUST end the machine process.
-**Verification**: Test
-
-## NT system, memory and debugging
-
-### NT-SYS-1 Extended section views
-
-**Rule**: Extended section calls MUST follow Wine 11.0 parameter checks, shared mappings and placeholder replacement. Preserving an unmapped placeholder MUST retain its reservation.
-**Verification**: Test
-
-### NT-SYS-2 Memory services
-
-**Rule**: Memory flush, lock, prefetch and WoW64 services MUST follow Wine 11.0 statuses, lengths and server requests. Process write barriers MUST order prior guest writes.
-An unconstrained private allocation MUST be able to use free user addresses outside the dynamic arena.
-An allocation without a base MUST be placed first-fit bottom-up from the lowest user granule (0x10000), as on Windows; the main image's preferred range MUST be held from process creation until the image is mapped there, so early allocations fill around it. Thread stacks are placed bottom-up as well; the host's own reservations fill the dynamic range top-down, as Windows places system memory, so they never take the low addresses the guest expects.
-Control-flow-guard protection bits MUST follow Windows. Allocation accepts `PAGE_TARGETS_INVALID` with an executable protection; with any other protection the status is `STATUS_INVALID_PARAMETER`. A protection change accepts `PAGE_TARGETS_NO_UPDATE` and `0x20000000` with an executable protection; with any other protection the status is `STATUS_INVALID_PARAMETER_4`. Accepted bits MUST NOT be stored in the page protection.
-**Verification**: Test
-
-### NT-SYS-3 Guest system state
-
-**Rule**: Locale and execution-state updates MUST affect only guest state. License queries MUST read `\Registry\Machine\Software\Wine\LicenseInformation` with Wine's type and length reporting.
-**Verification**: Test
-
-### NT-SYS-4 Debug services
-
-**Rule**: Debug attachment, continuation, object information and event waits MUST use Wine's server requests. Debug waits MUST block through machine scheduling.
-**Verification**: Test
-
-### NT-SYS-5 System stubs
-
-**Rule**: Fixed system stubs MUST retain Wine 11.0 statuses and output writes. Syscall-table stubs MUST raise Wine's noncontinuable stub exception. Unsupported LDT updates MUST return `STATUS_NOT_IMPLEMENTED`.
-**Verification**: Review — the implementations are compared with Wine's Unix sources and syscall stub table.
-
-### NT-SYS-6 Exception stack exhaustion
-
-**Rule**: Exception delivery MUST stop with a terminal guest stack overflow when its frame would cross the guard at the bottom of the thread stack. The failure MUST identify the exception that required the frame.
-**Verification**: Review — the frame boundary is checked before any guest stack write.
-**Basis**: Wine 11.0 `virtual_setup_exception` aborts when the exception frame reaches the last stack page.
-
-### NT-SYS-7 CPU exception records
-
-**Rule**: A CPU exception MUST reach the guest with the code, address, saved EIP and parameters that Windows x86 delivers.
-**Verification**: Test — the probe's output is compared with its output on Windows 11 x86, on both engines.
-
-BOUND out of range raises `STATUS_ARRAY_BOUNDS_EXCEEDED` at the instruction. User mode may use the gates for vectors 3, 4, 0x29, 0x2c, 0x2d and 0x2e. `INT n` through any other gate raises an access violation at the instruction, with parameters 0 and 0xffffffff. `INT 1` is therefore not a single step. `INT 4` raises `STATUS_INTEGER_OVERFLOW` one byte before the next instruction, where EIP stays. `INT 0x2c` raises `STATUS_ASSERTION_FAILURE` with the address and EIP at the instruction.
-
 ## Unix libraries
 
 ### WINE-UNIX-1 Guest ELF libraries
@@ -417,7 +227,7 @@ The pinned Wine source carries both through `tools/wine/patches`.
 
 ### WINE-UNIX-8 Text records
 
-**Rule**: While text records are on, the host font, DIB and DirectX paths and text probes MUST keep exactly the records listed below, in one sequence. While records are off, they MUST NOT keep any. Records beyond capacity MUST be counted as dropped.
+**Rule**: Full recording MUST keep the font, DIB, DirectX and probe records listed below in one sequence. Live subtitle recording MUST keep only drawn lines without target DIBs and the probe records, in that same order. The host MUST count dropped records beyond capacity and MUST NOT keep any records while recording is off.
 **Verification**: Test
 
 - Each drawn line, before composition: its thread, DC, font, clip, target DIB, and each glyph's code and device origin. The target is also found beneath a forwarding driver, such as a window's. Glyph-index text keeps its indices.
@@ -425,11 +235,11 @@ The pinned Wine source carries both through `tools/wine/patches`.
 - Each completed copy_rect, blend_rects or convert_to whose source holds text: both DIBs, the destination rectangle and the source map. Its destination then holds text too.
 - Each Direct3D 9 or 11 upload, draw, device copy, present or readback whose source holds text. It names both stores, the destination rectangle and any affine source map. Its destination then holds text too.
 - Each DirectDraw blit, Direct3D 7 draw and primary present whose source holds text. DirectDraw surfaces are guest memory, so they are named as memory, and the screen as the window that shows the primary.
-- Each text probe installation with its bindings and generation, each hit of a bound probe, and each probe that went stale (EXEC-PROBE-1). A hit keeps its thread, registers and copied spans.
+- Each text probe installation with its bindings and generation, each hit of a bound probe, and each probe that went stale (EXEC-PROBE-1). A hit keeps its thread, registers, copied spans and any associated guest reader result.
 
-A DIB is identified by its bits, stride, depth and rectangle origin, so every record locates its pixels in guest memory; a source holds text when its bytes overlap bytes that do. A device resource is identified by its frontend's content key and a window by its handle. Each record's font is a session key, and `glyph_characters` maps a glyph index in that font back to its characters. Measurement keeps no record, and neither does a copy between DIBs that never held text. Text extraction reads these where characters lose their identity; the session takes them through `take_text_records` and maps window surfaces through `window_planes`.
+A DIB is identified by its bits, stride, depth and rectangle origin, so every record locates its pixels in guest memory; a source holds text when its bytes overlap bytes that do. A device resource is identified by its frontend's content key and a window by its handle. Each record's font is a session key, and `glyph_characters` maps a glyph index in that font back to its characters. Measurement keeps no record, and neither does a copy between DIBs that never held text. Text extraction reads these where characters lose their identity; the session takes them through `take_text_records` and maps window surfaces through `window_planes`. The queue keeps at most 4,096 records and 2 MiB of probe payloads in total. Longer strings share that budget.
 
-`set_text_probes` names each probe by image file name, RVA and expected bytes, and binds it in the image mapped under that name. A probe stays unbound outside the image, off executable pages and on other bytes. It also stays unbound where the machine runs something else: a redirected entry, a direct body or a host thunk. When the mapped images change, the session binds the probes again before the next slice. An image is probed from the slice after the one that mapped it. Turning records off removes the probes.
+`set_text_probes` matches the image name, RVA and expected bytes on executable pages within the image. It skips replaced code and host trampolines. An explicit entry observer can bind at a redirect's start. Wine instructions remain observable in sections that also carry thunks. The session rebinds after image changes before the next slice and removes probes when recording stops. The guest loader loads the bundled x86 text provider, which returns its registration table on attach. Attach and revision-changing reader callbacks return control to the execution owner before the guest resumes. Calls preserve the interrupted thread's last error. Only direct memory sources request periodic samples, which run in normal guest slices without a new thread.
 
 ## Threads
 
@@ -526,7 +336,7 @@ Other windows follow WINE-GFX-10.
 **Rule**: When win32u starts explorer for its desktop, the process MUST NOT start. A new thread that skips the loader MUST instead create the desktop and message windows as explorer's desktop thread does, then dispatch their messages. The caller MUST return once the desktop is shown over the virtual screen, and showing it MUST NOT activate it.
 **Verification**: Test
 
-The desktop then answers sent messages whatever the process's own threads do, and no DLL sees its thread attach. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
+Before calling user32, the desktop thread MUST receive private static TLS blocks with template data and zero fill. DLLs receive no thread attach callbacks. The desktop answers sent messages whatever the process's own threads do. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 
@@ -572,7 +382,7 @@ Exclusive-mode DirectDraw frames retain non-shared base ownership and display mo
 ### WINE-IN-1 Presented window coordinates
 
 **Rule**: A host point on a plane's layer MUST reach that plane's window at the pixel shown, even when the base window is disabled. A press MUST keep its window until release. Other host points MUST reach the enabled base window, and scripted points the window under them, through the last presented content's origin (WINE-GFX-10).
-Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. Each entry into exclusive fullscreen MUST undo the first size the guest then gives the window, once its thread handles messages; later sizes MUST stay. Frames, points and planes MUST cover the whole screen at either size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
+Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A new or windowed device entering exclusive fullscreen MUST show its device window. It MUST also make its focus window foreground, active and focused, even when hidden. Each entry into exclusive fullscreen MUST undo the first size the guest then gives the window, once its thread handles messages; later sizes MUST stay. Frames, points and planes MUST cover the whole screen at either size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
 **Verification**: Test
 
 Every presenter's frames carry only that content, while the host shows caption, frame and menu bar natively.
@@ -643,7 +453,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 - Buttons, labels, frames, edits, combo boxes, list boxes, trackbars, status bars and progress bars.
 - Read-only text of many lines, read whole up to 65536 UTF-16 units.
-- List views that keep their strings.
+- List views that keep their strings. For list boxes, combo boxes and list views, the host skips item queries if the control or an ancestor is hidden in the snapshot. It reads current items on the first visible snapshot.
 - Picture statics, shown by their bitmap's pixels in the snapshot that first shows them.
 - Child dialogs, which show their controls and nothing themselves.
 
@@ -764,13 +574,14 @@ A front end input wake MUST return control to the front end at the next session 
 
 ### WINE-SES-3 Provisioned prefix
 
-**Rule**: A host MUST provision a new prefix from the installation's template, `share/hitode/prefix`, before starting its server. A host MUST run `wineboot.exe --restart` successfully once on its server before discovering game fonts and starting games. A process MUST start with its own variables, then those Wine's `add_registry_environment` adds.
+**Rule**: A host MUST provision a new prefix from the installation's template, `share/hitode/prefix`, before starting its server. On drive C, prefix preparation MUST create missing `users/Player/AppData/Local/Temp` and `users/Player/Documents` directories without replacing files or following profile symlinks.
+A host MUST run `wineboot.exe --restart` successfully once on its server before discovering game fonts and starting games. A process MUST start with its own variables, then those Wine's `add_registry_environment` adds.
 **Verification**: Test
 
 `tools/wine/prefix-template.sh` makes the template with standard Wine's `wineboot --init`. The restart creates the volatile keys and known DLLs for the server's lifetime. RunOnce and pending rename operations run at that boot boundary. The template is a distribution artifact, made where standard Wine runs, and not part of the repository.
 
-The transient boot machine uses Tier-1 translation. Its policy is independent
-of the application's resident optimization and computation policy.
+The Documents directory lets `CSIDL_PERSONAL` resolve without a create request.
+The transient boot machine uses Tier-1 translation. Its policy is independent of the application's resident optimization and computation policy.
 
 ### WINE-SES-4 Fixed identity
 
@@ -875,7 +686,6 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 **Rule**: Listed Wine conformance tests that pass on standard Wine MUST pass here with no failures. Each runs as its own program without arguments.
 **Verification**: Test
 
-
 ## Native video
 
 ### WINE-MEDIA-8 Native DirectShow graphs
@@ -933,7 +743,7 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 ### WINE-AUD-11 Remaining Wine exports
 
 **Rule**: The WinMM image MUST retain Wine 11's export names and ordinals. Unimplemented exports MUST call the original Wine module, loadable under a second name. Wine MCI wave playback MUST reach native wave output.
-`timeGetTime` MUST use the machine clock and its shared clock-poll admission.
+`timeGetTime` MUST use the machine clock and its shared clock-poll admission. After a successful `OpenDriver`, WinMM MUST pin each verified distribution `.acm` module for the process lifetime. Wine MUST still open and close each driver instance and stream. This intentionally extends Windows 11's ADPCM stream residency to direct `OpenDriver` calls, where Windows can unload the driver on `CloseDriver`.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/winmm.spec`.
 
@@ -948,6 +758,7 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 **Rule**: DirectMusic software synthesis MUST run through `adv-device::midi::Synth` and the session mixer on host time. Prefixes MUST install a default General MIDI collection when absent without replacing an existing file. Structured MIDI messages, SysEx messages and volume properties MUST control synthesized PCM output.
 **Verification**: Test
 **Basis**: Wine 11.0 `dmsynth.dll`, `dmusic.dll` and `dmloader.dll`.
+The Wine build patches `dmime.dll`. A wave segment whose RIFF size ends inside its data chunk loads, and audio paths create effect buffers of at least 150 ms.
 
 ## Native XAudio2
 

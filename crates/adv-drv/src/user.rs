@@ -45,6 +45,7 @@ const SURFACE_FUNCS: u32 = 1024;
 /// Rectangles in `struct window_rects`: window, client, visible.
 const CLIENT_RECT: u32 = 16;
 const VISIBLE_RECT: u32 = 32;
+const SWP_NOSIZE: u32 = 0x1;
 const SWP_NOMOVE: u32 = 0x2;
 const SWP_NOZORDER: u32 = 0x4;
 const SWP_NOREDRAW: u32 = 0x8;
@@ -361,6 +362,32 @@ pub fn enter_exclusive(
     )
 }
 
+/// Show `hwnd` and make `focus` the foreground window, as Direct3D 9 does when
+/// a windowed or new device enters exclusive fullscreen. `focus` can be hidden
+/// and stays so.
+pub fn show_exclusive(
+    env: &mut Env<'_>,
+    hwnd: u32,
+    focus: u32,
+    then: adv_machine::Continuation,
+) -> Outcome {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS;
+    set_window_pos(
+        env,
+        hwnd,
+        [0; 4],
+        flags,
+        Box::new(move |env, _| {
+            let target = module_base(env.cpu, env.sys.peb, "user32.dll")
+                .and_then(|base| module_export(env.cpu, base, "SetForegroundWindow"));
+            let Some(target) = target else {
+                return then(env, adv_machine::Resume::Returned(0));
+            };
+            Outcome::call(target, [focus], then)
+        }),
+    )
+}
+
 /// Record that no Direct3D 9 device is in exclusive fullscreen on `hwnd`.
 pub fn leave_exclusive(ext: &mut adv_machine::Ext, hwnd: u32) {
     if let Some(window) = ext.get_or_default::<Windows>().0.get_mut(&hwnd) {
@@ -597,6 +624,10 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
             return Outcome::Fail(format!("{MODULE}: {error}"));
         }
     }
+    adv_nt::process::init_desktop_tls(env, Box::new(move |env| create_desktop(env, event, loan)))
+}
+
+fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Outcome {
     let user32 = module_base(env.cpu, env.sys.peb, "user32.dll");
     let export = |name| user32.and_then(|base| module_export(env.cpu, base, name));
     let exports = (|| {

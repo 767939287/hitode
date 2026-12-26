@@ -9,8 +9,10 @@
   const route = $derived(nav.route);
   const inSettings = $derived(
     route.name === "settings" ||
+    route.name === "about" ||
     route.name === "advanced" ||
     route.name === "diagnostics" ||
+    route.name === "reports" ||
     route.name === "appearance" ||
     route.name === "covers" ||
       route.name === "game-storage" ||
@@ -19,6 +21,7 @@
       route.name === "save-sync" ||
       route.name === "wine-env" ||
       route.name === "gamepad" ||
+      route.name === "subtitles" ||
       route.name === "radial",
   );
 </script>
@@ -99,6 +102,9 @@
     --nav-height: clamp(46px, 7.6vh, 54px);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
+  }
+  .side.floating::-webkit-scrollbar {
+    display: none;
   }
   .floating .drag, .floating .navlabel, .floating .spacer { display: none; }
   .floating .rail-divider {
