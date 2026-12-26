@@ -139,6 +139,7 @@ pub fn run() {
     }
     let builder = tauri::Builder::default()
         .manage(game_storage::Activity::default())
+        .manage(metadata::accounts::Accounts::default())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("cover", |ctx, request, responder| {
             // File reads can block the webview thread when a refresh replaces
@@ -187,7 +188,10 @@ pub fn run() {
         gamepad::init(app.handle().clone(), &data_dir);
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(translation::Translations::new(&data_dir));
-        app.manage(std::sync::Mutex::new(library::Library::load(data_dir)?));
+        let library = library::Library::load(data_dir.clone())?;
+        #[cfg(not(windows))]
+        save_sync::history::set_tracking(library.track_play_time);
+        app.manage(std::sync::Mutex::new(library));
         #[cfg(not(windows))]
         sync_lan::init_runtime(app.handle());
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -277,6 +281,13 @@ pub fn run() {
                 metadata::metadata_enrich,
                 metadata::metadata_fill,
                 metadata::metadata_unlink,
+                metadata::accounts::play_account,
+                metadata::accounts::play_connect,
+                metadata::accounts::play_cancel_login,
+                metadata::accounts::play_disconnect,
+                metadata::accounts::play_read,
+                metadata::accounts::play_send,
+                metadata::accounts::play_minutes,
                 update::check_update,
                 update::install_update,
                 library::set_tracking,
@@ -314,7 +325,7 @@ pub fn run() {
                 network::saves::network_resolve_saves,
                 game_storage::list_game_copies,
                 game_storage::storage_summary,
-                game_storage::cover_orphans,
+                game_storage::cover_storage,
                 game_storage::clear_game_cache,
                 game_storage::clear_single_game_cache,
                 game_storage::list_imported_files,
@@ -386,6 +397,7 @@ pub fn run() {
                 sync_lan::save_sync_lan_remove_peer,
                 sync_lan::save_sync_lan_discover,
                 save_sync::set_subtitle_sync,
+                save_sync::history::play_history,
                 sync_lan::save_sync_lan_probe,
                 sync_lan::save_sync_game_info,
                 sync_lan::save_sync_set_work_key,
@@ -444,6 +456,13 @@ pub fn run() {
         metadata::metadata_enrich,
         metadata::metadata_fill,
         metadata::metadata_unlink,
+        metadata::accounts::play_account,
+        metadata::accounts::play_connect,
+        metadata::accounts::play_cancel_login,
+        metadata::accounts::play_disconnect,
+        metadata::accounts::play_read,
+        metadata::accounts::play_send,
+        metadata::accounts::play_minutes,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -460,7 +479,7 @@ pub fn run() {
         library::library_reorder,
         game_storage::list_game_copies,
         game_storage::storage_summary,
-        game_storage::cover_orphans,
+        game_storage::cover_storage,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -510,6 +529,13 @@ pub fn run() {
         metadata::metadata_enrich,
         metadata::metadata_fill,
         metadata::metadata_unlink,
+        metadata::accounts::play_account,
+        metadata::accounts::play_connect,
+        metadata::accounts::play_cancel_login,
+        metadata::accounts::play_disconnect,
+        metadata::accounts::play_read,
+        metadata::accounts::play_send,
+        metadata::accounts::play_minutes,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -542,7 +568,7 @@ pub fn run() {
         network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
-        game_storage::cover_orphans,
+        game_storage::cover_storage,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -604,6 +630,7 @@ pub fn run() {
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
         save_sync::set_subtitle_sync,
+        save_sync::history::play_history,
         sync_lan::save_sync_lan_probe,
         sync_lan::save_sync_game_info,
         sync_lan::save_sync_set_work_key,
@@ -699,6 +726,13 @@ pub fn run() {
         metadata::metadata_enrich,
         metadata::metadata_fill,
         metadata::metadata_unlink,
+        metadata::accounts::play_account,
+        metadata::accounts::play_connect,
+        metadata::accounts::play_cancel_login,
+        metadata::accounts::play_disconnect,
+        metadata::accounts::play_read,
+        metadata::accounts::play_send,
+        metadata::accounts::play_minutes,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -732,7 +766,7 @@ pub fn run() {
         network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
-        game_storage::cover_orphans,
+        game_storage::cover_storage,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -803,6 +837,7 @@ pub fn run() {
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
         save_sync::set_subtitle_sync,
+        save_sync::history::play_history,
         sync_lan::save_sync_lan_probe,
         sync_lan::save_sync_game_info,
         sync_lan::save_sync_set_work_key,
@@ -902,6 +937,13 @@ pub fn run() {
         metadata::metadata_enrich,
         metadata::metadata_fill,
         metadata::metadata_unlink,
+        metadata::accounts::play_account,
+        metadata::accounts::play_connect,
+        metadata::accounts::play_cancel_login,
+        metadata::accounts::play_disconnect,
+        metadata::accounts::play_read,
+        metadata::accounts::play_send,
+        metadata::accounts::play_minutes,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -935,7 +977,7 @@ pub fn run() {
         network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
-        game_storage::cover_orphans,
+        game_storage::cover_storage,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -1006,6 +1048,7 @@ pub fn run() {
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
         save_sync::set_subtitle_sync,
+        save_sync::history::play_history,
         sync_lan::save_sync_lan_probe,
         sync_lan::save_sync_game_info,
         sync_lan::save_sync_set_work_key,

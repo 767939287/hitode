@@ -1,4 +1,4 @@
-//! On-demand 2x super-resolution for low-resolution library covers.
+//! On-demand super-resolution for low-resolution library covers.
 //!
 //! Original covers in `<app_data_dir>/covers/` stay untouched; upscaled copies
 //! are cached under `<app_data_dir>/covers/upscaled/<filter>/` and served via
@@ -8,7 +8,7 @@
 use crate::covers;
 use crate::game_storage::Activity;
 use adv_display::plan::Upscaler;
-use adv_display::stages::fdat::{self, FdatModelSpec, FdatUpscaler};
+use adv_display::stages::fdat::{self, Fdat4x, FdatModelSpec, FdatUpscaler};
 use adv_display::stages::upscale::StillUpscaler;
 use adv_gpu::queue::DeviceOptions;
 use sha2::{Digest, Sha256};
@@ -36,11 +36,15 @@ enum CoverEngine {
 }
 
 /// Resolution thresholds below which automatic cover upscaling runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum Threshold {
+    #[serde(rename = "720p")]
     P720,
+    #[serde(rename = "1080p")]
     P1080,
+    #[serde(rename = "1440p")]
     P1440,
+    #[serde(rename = "all")]
     All,
 }
 
@@ -60,53 +64,70 @@ const FDAT_4X_MAX_DURATION: Duration = Duration::from_secs(10);
 const FDAT_MAX_MICROS_PER_LATENT_PX: u128 = 20;
 const FDAT_MIN_LATENT_PX_FOR_RATE_CHECK: u64 = 25_000;
 
-static FDAT_4X_STATE: AtomicU8 =
-    AtomicU8::new(if cfg!(any(target_os = "ios", target_os = "android")) {
-        FDAT_4X_CAPPED_2X
-    } else {
-        FDAT_4X_UNKNOWN
-    });
+// Cache hardware and throughput separately. Low power, thermal pressure and
+// memory headroom are transient and must never disable a later eligible job.
+static FDAT_4X_HARDWARE: OnceLock<Fdat4x> = OnceLock::new();
+static FDAT_4X_STATE: AtomicU8 = AtomicU8::new(FDAT_4X_UNKNOWN);
 
-fn fdat_4x_cached_state() -> Option<bool> {
-    match FDAT_4X_STATE.load(Ordering::Relaxed) {
-        FDAT_4X_ALLOWED => Some(true),
-        FDAT_4X_CAPPED_2X => Some(false),
-        _ => None,
+fn eligible_4x(hardware: Fdat4x, rate: u8) -> bool {
+    match hardware {
+        Fdat4x::Disabled => false,
+        Fdat4x::Measure2x => rate == FDAT_4X_ALLOWED,
+        Fdat4x::Ready => rate != FDAT_4X_CAPPED_2X,
     }
 }
 
-fn fdat_4x_allowed() -> bool {
-    if let Some(known) = fdat_4x_cached_state() {
-        return known;
+fn fdat_4x_cached_state() -> Option<bool> {
+    let rate = FDAT_4X_STATE.load(Ordering::Relaxed);
+    if cfg!(target_os = "android") || rate == FDAT_4X_CAPPED_2X {
+        return Some(false);
     }
-    let ok = fdat::supports_fast_4x();
-    let target = if ok {
-        FDAT_4X_ALLOWED
-    } else {
-        FDAT_4X_CAPPED_2X
-    };
-    let _ = FDAT_4X_STATE.compare_exchange(
-        FDAT_4X_UNKNOWN,
-        target,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
-    FDAT_4X_STATE.load(Ordering::Relaxed) == FDAT_4X_ALLOWED
+    FDAT_4X_HARDWARE.get().map(|&hw| eligible_4x(hw, rate))
+}
+
+#[cfg(target_os = "ios")]
+fn ipad_has_headroom() -> bool {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    unsafe extern "C" {
+        fn os_proc_available_memory() -> usize;
+    }
+    let info = NSProcessInfo::processInfo();
+    // Leave room for the compact Metal buffers, decoded pixels, JPEG output
+    // and the webview. Check the app's current allowance, not installed RAM.
+    !info.isLowPowerModeEnabled()
+        && matches!(info.thermalState(), NSProcessInfoThermalState::Nominal | NSProcessInfoThermalState::Fair)
+        // SAFETY: this system query takes no arguments and is available since iOS 13.
+        && unsafe { os_proc_available_memory() } >= 512 * 1024 * 1024
+}
+
+fn fdat_4x_allowed() -> bool {
+    #[cfg(target_os = "ios")]
+    if !ipad_has_headroom() {
+        return false;
+    }
+    fdat_4x_cached_state().unwrap_or_else(|| {
+        let hw = *FDAT_4X_HARDWARE.get_or_init(fdat::probe_4x);
+        eligible_4x(hw, FDAT_4X_STATE.load(Ordering::Relaxed))
+    })
 }
 
 fn demote_fdat_to_2x() {
     FDAT_4X_STATE.store(FDAT_4X_CAPPED_2X, Ordering::Relaxed);
 }
 
+fn latent_pixels(w: u32, h: u32, scale: u32) -> u64 {
+    if scale == 2 {
+        u64::from(w).div_ceil(2) * u64::from(h).div_ceil(2)
+    } else {
+        u64::from(w) * u64::from(h)
+    }
+}
+
 pub(crate) fn fdat_run_too_slow_for_4x(w: u32, h: u32, scale: u32, elapsed: Duration) -> bool {
     if scale >= 4 && elapsed >= FDAT_4X_MAX_DURATION {
         return true;
     }
-    let latent_px = if scale == 2 {
-        u64::from(w).div_ceil(2) * u64::from(h).div_ceil(2)
-    } else {
-        u64::from(w) * u64::from(h)
-    };
+    let latent_px = latent_pixels(w, h, scale);
     if latent_px < FDAT_MIN_LATENT_PX_FOR_RATE_CHECK {
         return false;
     }
@@ -237,18 +258,8 @@ fn ensure_fdat_model(app_data_dir: &Path, spec: FdatModelSpec) -> Result<Vec<u8>
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     crate::game_storage::exclude_from_backup(&dir);
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let tmp = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        spec.filename,
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write = fs::write(&tmp, &raw).and_then(|()| fs::rename(&tmp, &target));
-    if write.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write.map_err(|e| format!("failed to cache cover upscaling model: {e}"))?;
+    write_cache_file(&target, &raw)
+        .map_err(|e| format!("failed to cache cover upscaling model: {e}"))?;
     Ok(raw)
 }
 
@@ -403,13 +414,17 @@ fn store_upscaled(
     if let Some(root) = dir.parent() {
         crate::game_storage::exclude_from_backup(root);
     }
+    write_cache_file(&target, bytes)
+}
+
+fn write_cache_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let tmp = dir.join(format!(
-        ".{cache_name}.{}.{}.tmp",
+    let tmp = target.with_extension(format!(
+        "{}.{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let write = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &target));
+    let write = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, target));
     if write.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -433,7 +448,17 @@ fn cached_url(
     if (size.width as u32) < min_width || (size.height as u32) < min_height {
         return None;
     }
-    covers::upscaled_url_for(filter, &cache_name).map(|url| format!("{url}?w={}", size.width))
+    versioned_url(filter, &cache_name, size.width, &meta)
+}
+
+// The webview caches cover URLs as immutable. A same-size rebuild needs a new URL.
+fn versioned_url(filter: &str, name: &str, width: usize, meta: &fs::Metadata) -> Option<String> {
+    let version = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |age| age.as_nanos());
+    covers::upscaled_url_for(filter, name).map(|url| format!("{url}?w={width}&v={version}"))
 }
 
 fn desired_scale(engine: CoverEngine, w: u32, h: u32, threshold: Threshold, allow_4x: bool) -> u32 {
@@ -462,6 +487,67 @@ impl FdatRunError {
     }
 }
 
+// This cache contains driver binaries only. Both JaNai families use the
+// same kernels. The GPU backend checks the device and driver identifiers.
+#[cfg(any(target_os = "android", test))]
+const MAX_PIPELINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(any(target_os = "android", test))]
+fn read_pipeline_data(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take((MAX_PIPELINE_BYTES + 33) as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    let n = data.len().checked_sub(32)?;
+    if !(1..=MAX_PIPELINE_BYTES).contains(&n) || Sha256::digest(&data[..n])[..] != data[n..] {
+        return None;
+    }
+    data.truncate(n);
+    Some(data)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn save_pipeline_data(path: &Path, mut data: Vec<u8>, previous: &[u8]) {
+    if data.is_empty() || data.len() > MAX_PIPELINE_BYTES || data == previous {
+        return;
+    }
+    let digest = Sha256::digest(&data);
+    data.extend_from_slice(&digest);
+    // An unwritable or concurrently cleared cache must not fail the image.
+    let _ = write_cache_file(path, &data);
+}
+
+fn open_fdat(_dir: &Path, bytes: &[u8]) -> Result<FdatUpscaler, String> {
+    #[cfg(target_os = "android")]
+    {
+        let path = _dir.join(MODELS_DIR).join("fdat-pipelines.bin");
+        let previous = read_pipeline_data(&path).unwrap_or_default();
+        let cache = adv_gpu::pipeline::PipelineCache::load(&previous);
+        let runner = FdatUpscaler::from_safetensors_with_cache(bytes, Some(&cache))?;
+        if let Ok(data) = cache.serialize() {
+            save_pipeline_data(&path, data, &previous);
+        }
+        Ok(runner)
+    }
+    #[cfg(not(target_os = "android"))]
+    FdatUpscaler::from_safetensors(bytes)
+}
+
+// Large Android Vulkan tiles need about 353 MiB of scratch alone. Read
+// current system headroom; missing counters keep the compact default.
+#[cfg(any(target_os = "android", test))]
+fn has_large_tile_budget(meminfo: &str) -> bool {
+    let available_kib = meminfo.lines().find_map(|line| {
+        let mut cols = line.strip_prefix("MemAvailable:")?.split_whitespace();
+        let n = cols.next()?.parse::<u64>().ok()?;
+        (cols.next() == Some("kB")).then_some(n)
+    });
+    available_kib.is_some_and(|kib| kib >= 2 * 1024 * 1024)
+}
+
 fn run_fdat_scale(
     fdat_runner: &mut Option<(&'static str, FdatUpscaler)>,
     app_data_dir: &Path,
@@ -478,7 +564,7 @@ fn run_fdat_scale(
     if needs_init {
         *fdat_runner = None;
         let model_bytes = ensure_fdat_model(app_data_dir, spec).map_err(FdatRunError::Model)?;
-        let runner = FdatUpscaler::from_safetensors(&model_bytes).map_err(FdatRunError::Gpu)?;
+        let runner = open_fdat(app_data_dir, &model_bytes).map_err(FdatRunError::Gpu)?;
         if !runner.is_accelerated() {
             demote_fdat_to_2x();
             if use_4x {
@@ -490,6 +576,10 @@ fn run_fdat_scale(
         *fdat_runner = Some((spec.filename, runner));
     }
     let runner = &mut fdat_runner.as_mut().unwrap().1;
+    #[cfg(target_os = "android")]
+    runner.set_large_tiles(
+        std::fs::read_to_string("/proc/meminfo").is_ok_and(|s| has_large_tile_budget(&s)),
+    );
     let runner_scale = runner.scale();
     let started = Instant::now();
     match runner.upscale_rgb8(rgb, w, h) {
@@ -499,6 +589,15 @@ fn run_fdat_scale(
                 if runner_scale >= 4 {
                     *fdat_runner = None;
                 }
+            } else if runner_scale == 2
+                && latent_pixels(w, h, runner_scale) >= FDAT_MIN_LATENT_PX_FOR_RATE_CHECK
+            {
+                let _ = FDAT_4X_STATE.compare_exchange(
+                    FDAT_4X_UNKNOWN,
+                    FDAT_4X_ALLOWED,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
             }
             Ok((runner_scale, pixels))
         }
@@ -511,6 +610,12 @@ fn run_fdat_scale(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Request {
+    threshold: Threshold,
+    refresh: bool,
+}
+
 fn process_one(
     upscaler: &mut Option<StillUpscaler>,
     fdat_runner: &mut Option<(&'static str, FdatUpscaler)>,
@@ -518,8 +623,9 @@ fn process_one(
     original_name: &str,
     filter_name: &'static str,
     engine: CoverEngine,
-    threshold: Threshold,
+    request: Request,
 ) -> Result<Option<String>, String> {
+    let threshold = request.threshold;
     let Some(cache_name) = covers::upscaled_cache_name(original_name) else {
         return Ok(None);
     };
@@ -541,13 +647,15 @@ fn process_one(
         false
     };
     let scale = desired_scale(engine, w, h, threshold, allow_4x);
-    if let Some(url) = cached_url(
-        app_data_dir,
-        original_name,
-        filter_name,
-        w * scale,
-        h * scale,
-    ) {
+    if !request.refresh
+        && let Some(url) = cached_url(
+            app_data_dir,
+            original_name,
+            filter_name,
+            w * scale,
+            h * scale,
+        )
+    {
         return Ok(Some(url));
     }
     let (w, h, rgb) = decode_rgb8(mime, &bytes, threshold)?;
@@ -589,18 +697,28 @@ fn process_one(
         }
     };
     let encoded = encode_jpeg(w * out_scale, h * out_scale, &scaled)?;
+    if !fs::symlink_metadata(covers::directory(app_data_dir).join(original_name))
+        .is_ok_and(|meta| meta.is_file())
+    {
+        return Ok(None);
+    }
     store_upscaled(app_data_dir, filter_name, &cache_name, &encoded).map_err(|e| e.to_string())?;
-    Ok(covers::upscaled_url_for(filter_name, &cache_name)
-        .map(|url| format!("{url}?w={}", w * out_scale)))
+    Ok(cached_url(
+        app_data_dir,
+        original_name,
+        filter_name,
+        w * out_scale,
+        h * out_scale,
+    ))
 }
 
-type Key = (String, &'static str);
+type Key = (String, &'static str, bool);
 type Reply = Result<Option<String>, String>;
 
 struct Waiters {
     app_data_dir: PathBuf,
     engine: CoverEngine,
-    threshold: Threshold,
+    request: Request,
     activity: Activity,
     senders: Vec<mpsc::Sender<Reply>>,
 }
@@ -636,14 +754,14 @@ impl Worker {
         original_name: String,
         filter_name: &'static str,
         engine: CoverEngine,
-        threshold: Threshold,
+        request: Request,
         activity: Activity,
     ) -> mpsc::Receiver<Reply> {
         let (tx, rx) = mpsc::channel();
-        let key = (original_name, filter_name);
+        let key = (original_name, filter_name, request.refresh);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = state.waiters.get_mut(&key) {
-            entry.threshold = widen(entry.threshold, threshold);
+            entry.request.threshold = widen(entry.request.threshold, request.threshold);
             entry.senders.push(tx);
             if let Some(pos) = state.pending.iter().position(|k| k == &key) {
                 let item = state.pending.remove(pos);
@@ -665,7 +783,7 @@ impl Worker {
             Waiters {
                 app_data_dir,
                 engine,
-                threshold,
+                request,
                 activity,
                 senders: vec![tx],
             },
@@ -705,11 +823,11 @@ impl Worker {
                     key,
                     entry.app_data_dir.clone(),
                     entry.engine,
-                    entry.threshold,
+                    entry.request,
                     entry.activity.clone(),
                 )
             };
-            let (key, app_data_dir, engine, threshold, activity) = next;
+            let (key, app_data_dir, engine, request, activity) = next;
             let reply = if activity.is_busy() {
                 upscaler = None;
                 fdat_runner = None;
@@ -722,7 +840,7 @@ impl Worker {
                     &key.0,
                     key.1,
                     engine,
-                    threshold,
+                    request,
                 )
             };
             let senders = {
@@ -757,7 +875,9 @@ pub(crate) async fn cover_upscale(
     cover: String,
     filter: String,
     threshold: Option<String>,
+    refresh: Option<bool>,
 ) -> Result<Option<String>, String> {
+    let refresh = refresh.unwrap_or(false);
     let (filter_name, parsed_filter) = parse_filter(&filter)?;
     let parsed_threshold = parse_threshold(threshold.as_deref())?;
     let original_name = covers::normalize_stored(&cover);
@@ -787,18 +907,21 @@ pub(crate) async fn cover_upscale(
         // the highest scale eligible on this device, serve it directly.
         let fast_allow_4x = fdat_4x_cached_state() != Some(false);
         let scale = desired_scale(parsed_filter, w, h, parsed_threshold, fast_allow_4x);
-        if let Some(url) = cached_url(
-            &app_data_dir,
-            &original_name,
-            filter_name,
-            w * scale,
-            h * scale,
-        ) {
+        if !refresh
+            && let Some(url) = cached_url(
+                &app_data_dir,
+                &original_name,
+                filter_name,
+                w * scale,
+                h * scale,
+            )
+        {
             return Ok(Some(url));
         }
         if activity.is_busy() {
             // While a game runs, prefer an existing 2x cache hit over doing nothing.
-            if scale > 2
+            if !refresh
+                && scale > 2
                 && let Some(url) =
                     cached_url(&app_data_dir, &original_name, filter_name, w * 2, h * 2)
             {
@@ -811,7 +934,10 @@ pub(crate) async fn cover_upscale(
             original_name,
             filter_name,
             parsed_filter,
-            parsed_threshold,
+            Request {
+                threshold: parsed_threshold,
+                refresh,
+            },
             activity,
         );
         rx.recv().unwrap_or(Ok(None))
@@ -893,7 +1019,10 @@ mod tests {
             &name,
             "anime4k",
             CoverEngine::Display(Upscaler::Anime4k),
-            Threshold::P1080,
+            Request {
+                threshold: Threshold::P1080,
+                refresh: false,
+            },
         )
         .unwrap()
         .expect("low-res cover should produce upscaled url");
@@ -914,7 +1043,29 @@ mod tests {
             (w as usize * 2, h as usize * 2)
         );
 
-        assert_eq!(cached_url(&dir, &name, "anime4k", w * 2, h * 2), Some(url));
+        assert_eq!(
+            cached_url(&dir, &name, "anime4k", w * 2, h * 2),
+            Some(url.clone())
+        );
+        let rebuilt = process_one(
+            &mut upscaler,
+            &mut fdat_runner,
+            &dir,
+            &name,
+            "anime4k",
+            CoverEngine::Display(Upscaler::Anime4k),
+            Request {
+                threshold: Threshold::P1080,
+                refresh: true,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(url, rebuilt);
+        assert_eq!(
+            cached_url(&dir, &name, "anime4k", w * 2, h * 2),
+            Some(rebuilt)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -934,13 +1085,16 @@ mod tests {
             &name,
             "anime4k",
             CoverEngine::Display(Upscaler::Anime4k),
-            Threshold::P1080,
+            Request {
+                threshold: Threshold::P1080,
+                refresh: false,
+            },
         )
         .unwrap()
         .unwrap();
         assert!(upscaler.is_none());
         let req_path = format!("/upscaled/anime4k/{cache_name}");
-        assert!(cached.ends_with(&format!("{req_path}?w=64")));
+        assert!(cached.contains(&format!("{req_path}?w=64&v=")));
         let (mime, bytes) = covers::read_for_protocol(&dir, &req_path).unwrap();
         assert_eq!(mime, "image/jpeg");
         assert_eq!(bytes, jpeg);
@@ -971,6 +1125,43 @@ mod tests {
             b"bad",
             fdat::ILLUSTRATION_JANAI_V3_DENOISE_4X
         ));
+    }
+
+    #[test]
+    fn four_x_policy_requires_a_fast_sample_on_early_ipads() {
+        assert!(!eligible_4x(Fdat4x::Disabled, FDAT_4X_ALLOWED));
+        assert!(!eligible_4x(Fdat4x::Measure2x, FDAT_4X_UNKNOWN));
+        assert!(eligible_4x(Fdat4x::Measure2x, FDAT_4X_ALLOWED));
+        assert!(eligible_4x(Fdat4x::Ready, FDAT_4X_UNKNOWN));
+        for hw in [Fdat4x::Ready, Fdat4x::Measure2x] {
+            assert!(!eligible_4x(hw, FDAT_4X_CAPPED_2X));
+        }
+    }
+
+    #[test]
+    fn pipeline_data_rejects_corruption_and_truncation() {
+        let dir = temp_dir("pipelines");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.bin");
+        assert_eq!(read_pipeline_data(&path), None);
+        save_pipeline_data(&path, vec![1, 2, 3], &[]);
+        assert_eq!(read_pipeline_data(&path), Some(vec![1, 2, 3]));
+        let mut stored = fs::read(&path).unwrap();
+        stored[0] ^= 1;
+        fs::write(&path, &stored).unwrap();
+        assert_eq!(read_pipeline_data(&path), None);
+        fs::write(&path, &stored[..3]).unwrap();
+        assert_eq!(read_pipeline_data(&path), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn large_tiles_require_current_available_memory() {
+        assert!(has_large_tile_budget("MemAvailable: 2097152 kB"));
+        assert!(!has_large_tile_budget("MemAvailable: 2097151 kB"));
+        assert!(!has_large_tile_budget("MemTotal: 8388608 kB"));
+        assert!(!has_large_tile_budget("MemAvailable: 8388608 B"));
+        assert!(!has_large_tile_budget("MemAvailable: n/a"));
     }
 
     #[test]

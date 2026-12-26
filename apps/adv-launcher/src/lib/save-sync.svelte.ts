@@ -1,4 +1,5 @@
-import { call, inTauri, onHostEvent } from "./bridge";
+import { call as callHost, inTauri, onHostEvent } from "./bridge";
+import { library } from "./library.svelte";
 import { mergeSubtitleSync, prepareSubtitleSync, type SharedSubtitles } from "./fake-settings";
 import { t } from "./i18n.svelte";
 import type { LaunchFingerprint } from "./saves.svelte";
@@ -25,6 +26,15 @@ import {
 } from "./save-sync-health";
 
 export { hasRetryablePending, isCloudReportConfirmed };
+
+async function call<T>(command: string, args: Record<string, unknown>, fallback: T): Promise<T> {
+  try {
+    return await callHost(command, args, fallback);
+  } catch (error) {
+    if (error === "sync-state") throw t("无法读取同步设置。");
+    throw error;
+  }
+}
 
 export type {
   AttentionDotTone,
@@ -646,6 +656,7 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
     appliedFromInbox: false,
   });
   mergeSubtitleSync(gameId, summary.report.subtitles);
+  if (inTauri) void library.refresh();
   return summary;
 }
 
@@ -915,6 +926,7 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
     headPublished: false,
   });
   mergeSubtitleSync(gameId, report.subtitles);
+  if (inTauri) void library.refresh();
   return report;
 }
 

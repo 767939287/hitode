@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import { unfold } from "../lib/transitions";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
@@ -27,7 +28,8 @@
   import { reportContents } from "../lib/fake-settings";
   import { nav } from "../lib/nav.svelte";
   import { prefs, appearance } from "../lib/prefs.svelte";
-  import { general, setPref as set } from "../lib/settings-form.svelte";
+  import { general, retryTracking, setPref as set } from "../lib/settings-form.svelte";
+  import { playtimeTracking } from "../lib/play-sync.svelte";
   import { motionMs } from "../lib/reduced-motion";
   import { updates } from "../lib/updates.svelte";
 
@@ -83,7 +85,7 @@
         />
       </div>
     {/if}
-    <div class="row">
+    <div class="row upscaling">
       <span class="t">{t("超分辨率")}</span>
       <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
     </div>
@@ -152,6 +154,12 @@
         <span class="t">{t("记录游玩时间")}</span>
         <SettingsSwitch {touch} label={t("记录游玩时间")} checked={prefs.trackPlayTime} onchange={(v) => set("trackPlayTime", v)} />
       </div>
+      {#if playtimeTracking.failedTarget !== undefined}
+        <div class="row" role="alert">
+          <span class="t">{t("未能保存游玩时间记录设置。")}</span>
+          <button class="quiet" onclick={retryTracking}>{t("重试")}</button>
+        </div>
+      {/if}
     </section>
 
     {#if preview}
@@ -180,6 +188,7 @@
         <h2 id="g-saves">{t("存档")}</h2>
         <SaveStorageSetting />
         <SaveSyncSetting />
+        <PlaytimeSync />
       </section>
     {/if}
 
@@ -274,6 +283,13 @@
     flex-wrap: wrap;
   }
   :global([data-device="phone"]) .row { gap: 12px; flex-wrap: nowrap; }
+  :global([data-device="phone"]) .row.upscaling {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: var(--label-gap);
+    padding-block: var(--label-gap);
+    box-sizing: border-box;
+  }
   :global([data-device="phone"]) .t { flex-basis: auto; font-size: 15px; }
   :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }
   :global([data-device="phone"]) .quiet:active { background: var(--field); }

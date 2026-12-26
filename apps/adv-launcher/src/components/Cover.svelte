@@ -1,50 +1,87 @@
 <script module lang="ts">
+  import { deferCoverExit } from "../lib/grid-zoom";
   // Reuse the ratio measured by a sticker before a detail image loads.
   // A replacement URL invalidates it without retaining old image elements.
   const aspects = new WeakMap<object, { url: string; ratio: number }>();
 
   // Spread grid-tile hue sampling across frames so an initial burst of cover
   // loads never blocks painting with dozens of synchronous canvas readbacks.
-  const hueQueue: (() => void)[] = [];
+  const hueQueue = new Set<() => void>();
   let hueFrame = 0;
+
+  function drainHues() {
+    const deadline = performance.now() + 4;
+    for (const task of hueQueue) {
+      if (performance.now() >= deadline) break;
+      hueQueue.delete(task);
+      task();
+    }
+    hueFrame = hueQueue.size ? requestAnimationFrame(drainHues) : 0;
+  }
+
   function scheduleHue(task: () => void) {
-    hueQueue.push(task);
-    if (hueFrame) return;
-    hueFrame = requestAnimationFrame(function drain() {
-      hueFrame = 0;
-      const deadline = performance.now() + 4;
-      while (hueQueue.length && performance.now() < deadline) hueQueue.shift()!();
-      if (hueQueue.length) hueFrame = requestAnimationFrame(drain);
-    });
+    hueQueue.add(task);
+    if (!hueFrame) hueFrame = requestAnimationFrame(drainHues);
+    return () => {
+      if (hueQueue.delete(task) && !hueQueue.size) {
+        cancelAnimationFrame(hueFrame);
+        hueFrame = 0;
+      }
+    };
   }
 
   // Share one observer across windowed covers so far-offscreen tiles release
   // decoded RGBA bitmaps while keeping a generous scroll buffer pre-mounted.
-  const windowCallbacks = new WeakMap<Element, (visible: boolean) => void>();
-  const windowObservers = new Map<string, IntersectionObserver>();
-  function observeWindow(node: Element, onChange: (visible: boolean) => void): () => void {
+  type WindowPool = {
+    observer: IntersectionObserver;
+    callbacks: WeakMap<Element, (visible: boolean) => void>;
+  };
+  const phoneWindows = new WeakMap<Node, WindowPool>();
+  const wideWindows = new WeakMap<Node, WindowPool>();
+  function observeWindow(node: Element, scroller: HTMLElement | undefined, onChange: (visible: boolean) => void): () => void {
     if (typeof IntersectionObserver === "undefined") {
       onChange(true);
       return () => {};
     }
-    const margin = document.documentElement.dataset.device === "phone" ? "900px 600px" : "2400px 800px";
-    let observer = windowObservers.get(margin);
-    if (!observer) {
-      observer = new IntersectionObserver(
+    // A viewport margin cannot see through the library's overflow clip.
+    // Buffer adjacent rows inside the scrollport before a pinch reveals them.
+    const phone = document.documentElement.dataset.device === "phone";
+    const root = scroller ?? document;
+    const windowObservers = phone ? phoneWindows : wideWindows;
+    let pool = windowObservers.get(root);
+    if (!pool) {
+      const margin = scroller ? (phone ? "540px 0px" : "800px 0px") : (phone ? "900px 600px" : "2400px 800px");
+      const callbacks = new WeakMap<Element, (visible: boolean) => void>();
+      const observer = new IntersectionObserver(
         (entries) => {
           for (const entry of entries) {
-            windowCallbacks.get(entry.target)?.(entry.isIntersecting);
+            callbacks.get(entry.target)?.(entry.isIntersecting);
           }
         },
-        { rootMargin: margin },
+        { root: scroller ?? null, rootMargin: margin },
       );
-      windowObservers.set(margin, observer);
+      pool = { observer, callbacks };
+      windowObservers.set(root, pool);
     }
-    windowCallbacks.set(node, onChange);
+    const { observer, callbacks } = pool;
+    const recheck = () => {
+      observer.unobserve(node);
+      observer.observe(node);
+    };
+    let pending: Set<() => void> | undefined;
+    callbacks.set(node, (visible) => {
+      if (!visible && scroller) {
+        pending = deferCoverExit(scroller, recheck);
+        if (pending) return;
+      }
+      pending?.delete(recheck);
+      onChange(visible);
+    });
     observer.observe(node);
     return () => {
+      pending?.delete(recheck);
       observer.unobserve(node);
-      windowCallbacks.delete(node);
+      callbacks.delete(node);
     };
   }
 </script>
@@ -81,6 +118,7 @@
     lazy?: boolean;
     /** Unmount far-offscreen `<img>` elements to release decoded cover bitmaps. */
     windowed?: boolean;
+    scroller?: HTMLElement | undefined;
     onart?: ((image: HTMLImageElement | undefined) => void) | undefined;
     blend?: boolean;
     ontint?: ((hue: number | undefined) => void) | undefined;
@@ -88,7 +126,7 @@
 
   let {
     game, children, style = "", measure, ontint, onart,
-    hero = false, immersive = false, upscale = false, blend = false, lazy = false, windowed = false,
+    hero = false, immersive = false, upscale = false, blend = false, lazy = false, windowed = false, scroller,
   }: Props = $props();
 
   let host = $state<HTMLElement>();
@@ -98,7 +136,7 @@
       inWindow = true;
       return;
     }
-    return observeWindow(host, (visible) => {
+    return observeWindow(host, scroller, (visible) => {
       inWindow = visible;
     });
   });
@@ -144,7 +182,8 @@
     const _threshold = prefs.coverUpscaleThreshold;
     void [_mode, _filter, _global, _threshold];
     const dims = knownCoverDimensions(rawUrl);
-    if (dims) requestCoverUpscale(game.id, rawUrl, dims[0], dims[1]);
+    // A cleanup changes the displayed URL, but should not immediately rebuild it.
+    if (dims) untrack(() => requestCoverUpscale(game.id, rawUrl, dims[0], dims[1]));
   });
 
   let deferredHue = $state.raw<{ url: string; value: number | undefined }>();
@@ -167,13 +206,11 @@
     if (deferredHue && deferredHue.url === url) return;
     const img = pendingHueImage?.url === url ? pendingHueImage.image : ready.image;
     if (!img) return;
-    let canceled = false;
-    scheduleHue(() => {
-      if (canceled || ready.url !== baseUrl) return;
+    return scheduleHue(() => {
+      if (ready.url !== baseUrl) return;
       deferredHue = { url: ready.url, value: coverHue(img, game) };
       if (pendingHueImage?.image === img) pendingHueImage = undefined;
     });
-    return () => { canceled = true; };
   });
   const hue = $derived(
     ontint
@@ -193,23 +230,24 @@
 {#snippet photo(owner: { id: string; rawUrl: string; srcUrl: string })}
   <img
     {@attach develop}
-    loading={lazy ? "lazy" : "eager"} decoding="async" src={owner.srcUrl} alt="" draggable="false"
+    loading={lazy && !(windowed && scroller) ? "lazy" : "eager"} decoding="async" src={owner.srcUrl} alt="" draggable="false"
     onload={(event) => {
       const img = event.currentTarget;
       if (!(img instanceof HTMLImageElement) || !img.naturalHeight) return;
       if (owner.id !== game.id || owner.rawUrl !== baseUrl) return;
       if (owner.srcUrl === owner.rawUrl) {
         rememberCoverDimensions(owner.rawUrl, img.naturalWidth, img.naturalHeight);
-        if (upscale && !hidden) {
-          requestCoverUpscale(owner.id, owner.rawUrl, img.naturalWidth, img.naturalHeight);
-        }
       }
       const aspect = img.naturalWidth / img.naturalHeight;
       if (measure || hero) aspects.set(game, { url: owner.rawUrl, ratio: aspect });
       if (ontint || onart) {
         loaded = { url: owner.rawUrl, ratio: aspect, image: img };
       } else if (hero || measure) {
-        if (measure && appearance.floatingLibrary && !hidden) pendingHueImage = { url: owner.rawUrl, image: img };
+        // A remounted tile already has its hue. No queued task will clear
+        // a second reference to the bitmap when it leaves the window again.
+        pendingHueImage = measure && appearance.floatingLibrary && !hidden && deferredHue?.url !== owner.rawUrl
+          ? { url: owner.rawUrl, image: img }
+          : undefined;
         loaded = { url: owner.rawUrl, ratio: aspect };
       }
       measure?.(owner.rawUrl, aspect);
@@ -324,6 +362,11 @@
   }
   .art:not(.blur) {
     border-radius: inherit;
+  }
+  /* The moving card already has a layer. On Android separate layers for
+     the clip, art and image multiply texture use during a pinch. */
+  :global(:root:is([data-platform="android"], [data-simulated])) .tile :is(.art, img) {
+    backface-visibility: visible;
   }
   .art.placeholder::after {
     content: "";

@@ -56,11 +56,12 @@
   let animateDetail = $state(false);
   let manageId = $state<string | null>(null);
   /** "已从游戏库移除" with undo, shown for a few seconds after a removal. */
-  let undoToast = $state(false);
+  const undoToast = $derived(view.removal);
+  let removeError = $state("");
 
   $effect(() => {
-    if (!undoToast) return;
-    const timer = setTimeout(() => (undoToast = false), 5000);
+    if (!undoToast || undoToast.busy) return;
+    const timer = setTimeout(() => (view.removal = null), 5000);
     return () => clearTimeout(timer);
   });
 
@@ -90,12 +91,17 @@
     if (searching) queueMicrotask(() => searchInput?.focus());
   }
 
-  function remove(game: Game) {
-    void library.remove(game.id);
-    removed();
+  async function remove(game: Game) {
+    try {
+      await library.remove(game.id);
+      removed(game, false);
+    } catch (error) {
+      removeError = String(error);
+    }
   }
 
   function openDetail(id: string) {
+    removeError = "";
     animateDetail = true;
     view.selectedId = id;
     view.detailOpen = true;
@@ -106,26 +112,29 @@
     view.clearSelection();
   }
 
-  /**
-   * One transition both ways, so a page closed while it opens turns around
-   * where it is. The floating page moves only its content, by `--away`.
-   */
-  function detailPage(_node: Element) {
+  // Fade the stationary glass and slide only the content. Animating an
+  // inherited custom property invalidates every descendant on each frame.
+  function detailPage(node: Element, part: "page" | "body") {
+    const body = part === "body";
     return ((options?: { direction: "in" | "out" }) => {
+      if (body && !floating) return { duration: 0 };
+      if (!body) node.setAttribute("data-moving", "");
       const leaving = options?.direction === "out";
       const entrance = animateDetail ? motionMs(floating ? "slow" : "medium") : 0;
       return {
         duration: leaving ? motionMs("base") : entrance,
         easing: cubicOut,
-        css: (t: number, u: number) => `opacity: ${t};` + (floating ? `--away: ${u}` : `transform: translateX(${u * 24}px)`),
+        css: (t: number, u: number) => body
+          ? `transform: translate3d(0, ${u * 36}px, 0)`
+          : `opacity: ${t};` + (floating ? "" : `transform: translateX(${u * 24}px)`),
       };
     }) as () => TransitionConfig;
   }
 
-  function removed(deletedFiles = false) {
+  function removed(game: Game, deletedFiles: boolean) {
     closeDetail();
     manageId = null;
-    undoToast = !deletedFiles;
+    view.removed(game, deletedFiles);
   }
 
   onMount(() => {
@@ -312,9 +321,10 @@
     style:--cover-hue={tint}
     role="dialog"
     aria-label={t("游戏详情")}
-    transition:detailPage
+    transition:detailPage={"page"}
+    onintroend={(event) => event.currentTarget.removeAttribute("data-moving")}
   >
-    <div class="page-body">
+    <div class="page-body" transition:detailPage={"body"}>
       <div class="back">
         <button class="icon-btn" onclick={closeDetail} aria-label={t("返回游戏库")}>
           <Icon name="chevron-left" size={22} stroke={1.6} />
@@ -335,6 +345,7 @@
           </GameActions>
           {#if game.offline === "missing" && !blocked}
             <button class="quiet remove" onclick={() => remove(game)}>{t("从游戏库移除")}</button>
+            {#if removeError}<p role="alert">{removeError}</p>{/if}
           {/if}
 
           <DetailMetadata {game} phone />
@@ -346,7 +357,8 @@
 {/if}
 
 {#if managed}
-  <PhoneManageSheet game={managed} returnTo={current?.id ?? null} inDetail={current !== null} onclose={() => (manageId = null)} onremoved={removed} />
+  {@const target = managed}
+  <PhoneManageSheet game={managed} returnTo={current?.id ?? null} inDetail={current !== null} onclose={() => (manageId = null)} onremoved={(deleted) => removed(target, deleted)} />
 {/if}
 
 {#if arranging}
@@ -355,8 +367,8 @@
 
 {#if undoToast}
   <div class="toast" role="status" transition:fly={{ y: 16, duration: motionMs("base") }}>
-    <span style="flex: 1">{t("已从游戏库移除")}</span>
-    <button onclick={() => { void library.undoRemove(); undoToast = false; }}>{t("撤销")}</button>
+    <span style="flex: 1">{t(undoToast.failed ? "撤销失败，请重试。" : "已从游戏库移除")}</span>
+    <button disabled={undoToast.busy} onclick={() => void view.undoRemoval()}>{t("撤销")}</button>
   </div>
 {/if}
 
@@ -606,6 +618,7 @@
     inset: 0;
     z-index: 5;
     overflow: hidden;
+    overflow: clip;
   }
   .page.floating {
     background-color: var(--bg);
@@ -613,9 +626,14 @@
     -webkit-backdrop-filter: var(--glass-blur);
     backdrop-filter: var(--glass-blur);
   }
-  /* Keep the full-screen blur stationary. Only composite the detail content
-     during entry, without sampling a different slice of the grid every frame. */
-  .page.floating .page-body { translate: 0 calc(var(--away, 0) * 36px); }
+  /* Chromium repeats layout for native selects on each ancestor transform.
+     The metadata labels paint their own value and arrow. Keep the transparent
+     hit targets in place and skip only their interiors during motion. */
+  :global(:root:is([data-platform="android"], [data-simulated])) .page:global([data-moving]) :global(.meta select) {
+    content-visibility: hidden;
+    width: 100%;
+    height: 100%;
+  }
   .floating .detail-grid { padding: 20px; box-sizing: border-box; }
   .page-body, .grid-wrap.floating { scrollbar-width: none; }
   .page-body::-webkit-scrollbar, .grid-wrap.floating::-webkit-scrollbar { display: none; }

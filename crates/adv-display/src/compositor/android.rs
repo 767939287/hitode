@@ -119,6 +119,30 @@ impl Geometry {
     }
 }
 
+// A directly attached swap bypasses the output pass. SurfaceControl needs
+// the physical tiles in buffer coordinates, before crop, rotation or scale.
+fn buffer_damage<R: From<adv_gpu::Rect>>(
+    damage: &adv_gpu::Region,
+    size: (u32, u32),
+    tile: (u32, u32),
+    rects: &mut Vec<R>,
+) {
+    if damage.size() == size {
+        damage.aligned_parts_into_as(usize::MAX, tile, rects);
+    } else {
+        rects.clear();
+        rects.push(
+            adv_gpu::Rect {
+                x: 0,
+                y: 0,
+                w: size.0,
+                h: size.1,
+            }
+            .into(),
+        );
+    }
+}
+
 // The callback belongs to the replacing transaction, not to the old image.
 // Returning all superseded entries newest-first ensures that if an earlier
 // transaction's callback was dropped on an older ROM, its buffer is also
@@ -234,7 +258,7 @@ mod native {
     use super::present_fence::{PresentFence, Progress};
     use super::*;
     use crate::compositor::*;
-    use crate::plan::HostLayer;
+    use crate::plan::{HostLayer, Source};
     use adv_gpu::present::Export;
     use std::{
         ffi::{c_char, c_void},
@@ -259,6 +283,11 @@ mod native {
                 right: (r.x + r.w) as i32,
                 bottom: (r.y + r.h) as i32,
             }
+        }
+    }
+    impl From<adv_gpu::Rect> for ARect {
+        fn from(r: adv_gpu::Rect) -> Self {
+            Rect::from(r).into()
         }
     }
     #[repr(C)]
@@ -1086,20 +1115,19 @@ mod native {
                     LayerId::Host(HostLayer::Damage) => damage_layer.as_ref().unwrap(),
                     LayerId::Host(_) => panic!("host content is not implemented"),
                 };
-                self.rects.clear();
                 let size = acquired.image.image().desc().size;
-                let damage = if layer.damage.size() == (size.width, size.height) {
-                    layer.damage.rects()
+                // Pooled output has already been tiled by the display plan.
+                let tile = if acquired.layer == LayerId::Base && layer.source == Source::Base {
+                    acquired.image.damage_granularity()
                 } else {
-                    vec![adv_gpu::Rect {
-                        x: 0,
-                        y: 0,
-                        w: size.width,
-                        h: size.height,
-                    }]
+                    (1, 1)
                 };
-                self.rects
-                    .extend(damage.into_iter().map(|r| ARect::from(Rect::from(r))));
+                buffer_damage(
+                    &layer.damage,
+                    (size.width, size.height),
+                    tile,
+                    &mut self.rects,
+                );
                 unsafe {
                     ASurfaceTransaction_setDamageRegion(
                         tx,
@@ -1322,6 +1350,44 @@ mod tests {
             1
         );
         assert!(fence.is_ready());
+    }
+
+    // spec: AND-APP-10, GFX-REC-5
+    #[test]
+    fn direct_buffer_damage_uses_tiles_without_changing_logical_damage() {
+        let size = (97, 51);
+        let mut damage = Region::empty(size);
+        let mut rects = Vec::<adv_gpu::Rect>::new();
+        damage.add(adv_gpu::Rect {
+            x: 94,
+            y: 40,
+            w: 3,
+            h: 1,
+        });
+        buffer_damage(&damage, size, (32, 32), &mut rects);
+        assert_eq!(
+            rects,
+            [adv_gpu::Rect {
+                x: 64,
+                y: 32,
+                w: 33,
+                h: 19
+            }]
+        );
+        assert_eq!(damage.area(), 9 * 8);
+        buffer_damage(&damage, (80, 40), (32, 32), &mut rects);
+        assert_eq!(
+            rects,
+            [adv_gpu::Rect {
+                x: 0,
+                y: 0,
+                w: 80,
+                h: 40
+            }]
+        );
+        damage.clear();
+        buffer_damage(&damage, size, (32, 32), &mut rects);
+        assert!(rects.is_empty());
     }
 
     #[test]

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import PlaytimeSync from "../components/PlaytimeSync.svelte";
+  import { tick } from "svelte";
+  import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import GameSheetHeader from "../components/GameSheetHeader.svelte";
@@ -89,7 +92,7 @@
   let renameValue = $state("");
 
   /// A destructive action waiting for the player's explicit confirmation.
-  let pendingConfirm = $state<{ text: string; label: string; act: () => Promise<void> } | null>(null);
+  let pendingConfirm = $state<Confirmation | null>(null);
 
   let creatingSet = $state(false);
   let newSetName = $state("");
@@ -105,6 +108,17 @@
   let manualKind = $state<LocationKind>("directory");
 
   let syncInfo = $state<GameSyncInfoView | null>(null);
+  let syncInfoFailed = $state(false);
+  const visit = nav.visit;
+  function focusSync(node: HTMLElement) {
+    if (!visit.focusSync) return;
+    void tick().then(() => {
+      if (!node.isConnected || !visit.focusSync) return;
+      visit.focusSync = false;
+      node.focus({ preventScroll: true });
+      node.scrollIntoView({ block: "start" });
+    });
+  }
   let syncing = $state(false);
   let conflictSource = $state<SyncSource>("lan");
   let activeConflict = $state<SyncConflict | null>(null);
@@ -159,6 +173,7 @@
       backups = revs;
       profile = prof;
       syncInfo = sinfo;
+      syncInfoFailed = !sinfo;
     } catch (e) {
       error = String(e);
     } finally {
@@ -179,13 +194,13 @@
     void refresh();
   });
 
-  async function run(work: () => Promise<void>, okMessage?: string) {
+  async function run(work?: () => Promise<void>, okMessage?: string) {
     if (busy) return;
     busy = true;
     error = "";
     status = "";
     try {
-      await work();
+      await work?.();
       await refresh();
       if (okMessage) status = okMessage;
     } catch (e) {
@@ -220,12 +235,6 @@
       return;
     }
     await act();
-  }
-
-  async function confirmPending() {
-    const ask = pendingConfirm;
-    pendingConfirm = null;
-    if (ask) await ask.act();
   }
 
   /** Names a few devices and counts the rest. */
@@ -447,12 +456,17 @@
     });
   }
 
-  async function doDeleteBackup(rev: SaveRevisionSummary) {
-    if (rev.pinned) return;
-    openBackupMenu = null;
-    await run(async () => {
-      await deleteBackup(gameId, rev.setId, rev.revId);
-    }, t("已删除"));
+  function doDeleteBackup(rev: SaveRevisionSummary) {
+    if (busy || rev.pinned) return;
+    pendingConfirm = {
+      text: t("删除「{0}」中 {1} 的备份（{2}）？此操作无法撤销。", setNameById(rev.setId),
+        formatSaveTime(rev.createdAt), storageSize(rev.totalBytes)),
+      label: t("删除"),
+      act: () => run(async () => {
+        openBackupMenu = null;
+        await deleteBackup(gameId, rev.setId, rev.revId);
+      }, t("已删除")),
+    };
   }
 
   async function doRecover(action: RecoveryAction) {
@@ -484,8 +498,7 @@
   onkeydown={(e) => {
     if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
-      if (importing) importing = false;
-      else nav.back();
+      if (!nav.requestBack()) nav.back();
     }
   }}
 />
@@ -526,15 +539,7 @@
         {#if error}<p class="alert" role="alert">{error}</p>{/if}
         {#if status}<p class="status" role="status">{status}</p>{/if}
         {#if pendingConfirm}
-          <div class="notice tx-notice" role="alertdialog">
-            <div class="tx-text"><strong>{pendingConfirm.text}</strong></div>
-            <div class="tx-actions">
-              <button class="primary sm destructive-button" disabled={busy} onclick={() => void confirmPending()}>
-                {pendingConfirm.label}
-              </button>
-              <button class="quiet" onclick={() => (pendingConfirm = null)}>{t("取消")}</button>
-            </div>
-          </div>
+          <ActionConfirmation request={pendingConfirm} {busy} onclose={() => (pendingConfirm = null)} />
         {/if}
 
         {#if loading && !setsView}
@@ -781,7 +786,7 @@
                         <button
                           class="chip danger"
                           disabled={busy || rev.pinned}
-                          onclick={() => void doDeleteBackup(rev)}
+                          onclick={() => doDeleteBackup(rev)}
                         >
                           {rev.pinned ? t("解锁后可删除") : t("删除")}
                         </button>
@@ -800,7 +805,7 @@
             <section class="sec">
               <div class="sec-head">
                 <div class="head-left">
-                  <h2>{t("跨设备同步")}</h2>
+                  <h2 class="sync-heading" tabindex="-1" {@attach focusSync}>{t("跨设备同步")}</h2>
                   {#if pendingCloud}
                     <span
                       class="sync-pending-tag"
@@ -842,6 +847,9 @@
                 </div>
               </div>
 
+              {#key syncInfo}
+                <PlaytimeSync {game} inSaves disabled={busy || syncing} />
+              {/key}
               <div class="rows">
                 <div class="row-block">
                   <div class="row">
@@ -908,6 +916,12 @@
                   }}
                 />
               {/if}
+            </section>
+          {:else if syncInfoFailed}
+            <section class="sec">
+              <h2 class="sync-heading" tabindex="-1" {@attach focusSync}>{t("跨设备同步")}</h2>
+              <p role="alert">{t("无法读取同步设置。")}</p>
+              <button class="quiet sm accent-text" disabled={busy || syncing} onclick={() => run()}>{t("重试")}</button>
             </section>
           {/if}
 
@@ -1068,6 +1082,7 @@
 </main>
 
 <style>
+  .sync-heading { scroll-margin-top: 24px; }
   .wrap {
     flex: 1 1 0;
     min-height: 0;
@@ -1127,12 +1142,6 @@
   }
   .status {
     color: var(--fg2);
-  }
-  .destructive-button {
-    background: var(--danger);
-  }
-  :global(:root[data-theme="dark"]) .destructive-button {
-    color: var(--bg);
   }
   .tx-notice {
     flex-direction: column;

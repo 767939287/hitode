@@ -46,9 +46,11 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 
 ### HOST-OVL-8 Game title bar
 
-**Rule**: On macOS the game screen MUST make the window and title bar opaque and show the game's title above the game. Its pause button MUST send the same `pause` event, and the overlay MUST NOT float one over the game. Leaving the game screen MUST restore the transparent window and title bar.
+**Rule**: In windowed mode the game screen MUST show the game's title in an opaque title bar above the game. Full screen MUST hide the title bar and system menu bar until the pointer reaches the top edge. Leaving the game screen MUST restore the transparent title bar.
 **Applies to**: Launcher, macOS
 **Verification**: Review — AppKit title bars need a headed window, which no test runs.
+
+The window MUST remain opaque. The title bar's pause button MUST send the same `pause` event. The overlay MUST NOT float a pause button over the game.
 
 ### HOST-OVL-9 Hidden overlay
 
@@ -74,7 +76,7 @@ A native text selection holds the displayed original and translation while the r
 **Applies to**: Launcher
 **Verification**: Test
 
-The local reader switch and position override persist per game. Automatic translation starts off unless the player explicitly authorized future sessions for this game and saved provider configuration. That permission stays on this device. A connection is the profile's protocol, endpoint, key and model. Automatic source selection checks each reading, including updates from the same source. Japanese hooks and punctuated Japanese GDI readings qualify as candidates. Established hook candidates retain punctuation reactions and short mixed-script dialogue. An unpunctuated GDI caption alone requires player selection before automatic translation. During initial detection, conflicting candidates pause automatic translation while they coexist. Matching draws within 150 ms count as one after Unicode, spacing and punctuation normalization. After three settled lines, the reader keeps the established source active when another appears. A suggested source is preselected for confirmation. Unconfirmed previews neither replace a saved choice nor trigger translation. A unique match for each saved source bypasses confirmation. It skips GDI batches with multiple menu accelerators. Within 150 ms it favors a punctuated reading over an unfinished one and rejects shorter subsequences from other hooks. An automatically chosen engine hook can repeat every glyph. For rows with at least four character runs, the overlay removes their common repetition factor before display and translation. A doubled multi-character Han name before a Japanese quotation marks that source for speaker deduplication. This applies to automatic readings and the repeat filter. The source picker retains the original readings. The translation delay is independent of fragment assembly. A single multi-character string with terminal punctuation waits 200 ms unless this source has used control-prefixed rows. Other full strings wait 500 ms. Other fragments and character runs wait 1.5 s. A late continuation still joins within the assembly window and supersedes pending work. History keeps quick replies before translation settles. Prefix extensions before settling and same-source replacements within a 150 ms burst share a history entry. The target follows the app language unless the player enters a language. The overlay submits the resolved target and its merged tables together. Game entries override inherited global entries. Holding Ctrl or hiding the bar suspends automatic requests and cancels pending automatic work. Capture and history continue. Resuming considers only the current reading. The system message includes the target in the default or custom prompt and keeps the full term and character-name tables in a stable order.
+The local reader switch and position override persist per game. Automatic translation starts off unless the player explicitly authorized future sessions for this game and saved provider configuration. That permission stays on this device. A connection is the profile's protocol, endpoint, key and model. Automatic source selection checks each reading, including updates from the same source. Japanese hooks and punctuated Japanese GDI readings qualify as candidates. Established hook candidates retain punctuation reactions and short mixed-script dialogue. An unpunctuated GDI caption alone requires player selection before automatic translation. During initial detection, conflicting candidates pause automatic translation while they coexist. Matching draws within 150 ms count as one after Unicode, spacing and punctuation normalization. When one candidate repeats every glyph of another after normalization, automatic selection prefers the original reading. After three settled lines, the reader keeps the established source active when another appears. A suggested source is preselected for confirmation. Unconfirmed previews neither replace a saved choice nor trigger translation. A unique match for each saved source bypasses confirmation. It skips GDI batches with multiple menu accelerators. Within 150 ms it favors a punctuated reading over an unfinished one and rejects shorter subsequences from other hooks. An automatically chosen engine hook can repeat every glyph. For rows with at least four character runs, the overlay removes their common repetition factor before display and translation. A doubled multi-character Han name before a Japanese quotation marks that source for speaker deduplication. This applies to automatic readings and the repeat filter. The source picker retains the original readings. The translation delay is independent of fragment assembly. A single multi-character string with terminal punctuation waits 200 ms unless this source has used control-prefixed rows. Other full strings wait 500 ms. Other fragments and character runs wait 1.5 s. A late continuation still joins within the assembly window and supersedes pending work. History keeps quick replies before translation settles. Prefix extensions before settling and same-source replacements within a 150 ms burst share a history entry. The target follows the app language unless the player enters a language. The overlay submits the resolved target and its merged tables together. Game entries override inherited global entries. Holding Ctrl or hiding the bar suspends automatic requests and cancels pending automatic work. Capture and history continue. Resuming considers only the current reading. The system message includes the target in the default or custom prompt and keeps the full term and character-name tables in a stable order.
 
 Each request appends the current reading after the previous user and assistant turns. The player can select a limit of 0–16 pairs (default 4) within 4 KiB of UTF-8 dialogue. Zero omits history. On overflow the launcher keeps the newest whole pairs fitting half the turn limit (rounded up) and 2 KiB. Local hits, cancelled work and incomplete responses do not append turns. Changing the resolved target, vocabulary or translation configuration clears both the conversation and cached results.
 
@@ -145,6 +147,8 @@ Optimized kernels MUST retain the selected model, weights and arithmetic precisi
 
 **Rule**: Compositor capabilities MUST select direct scaling or a damage-limited output pass on every platform. Scaling without upscaling MUST preserve sharp-bilinear sampling over the compositor's black base.
 **Verification**: Test
+
+Output rectangles MUST stay disjoint and aligned to the output tile grid when coarsened to the rectangle limit. The outermost tiles stop at the image edges.
 
 The executor MUST use one render pass per target, including every composed video draw. Its recorder MUST hold pass counts and supported GPU timestamps.
 
@@ -354,6 +358,12 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Applies to**: Launcher
 **Verification**: Test
 
+### HOST-LIB-13 Cover storage
+
+**Rule**: Cover cleanup MUST preserve originals referenced by games or archived records and MUST NOT follow symbolic links. Smart cleanup MUST retain upscales needed by any owner under its effective filter and resolution threshold. Single-game cleanup MUST keep shared upscales.
+**Applies to**: Launcher
+**Verification**: Test
+
 ### HOST-LIB-12 Wine environment maintenance
 
 **Rule**: Wine environment cleanup MUST measure and remove selected prefix areas without following symbolic links or double-counting temporary directories. Non-temporary resets while the Wine server has started MUST be deferred to the next launch before server startup.
@@ -414,11 +424,38 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Applies to**: Launcher
 **Verification**: Test
 
-### HOST-UPDATE-1 Update check
+### HOST-VNDB-7 Account connections and play records
 
-**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB pages, Bangumi subjects, NextMoe works on kungal.com, and hitode-project repository, author, and community pages.
+**Rule**: Each source MUST have its own account connection and keep its existing metadata consent. Reading or publishing records MUST use the linked work ID and current account. A manual write MUST check for remote changes and preserve fields outside the confirmed edit.
 **Applies to**: Launcher
 **Verification**: Test
+
+- Bangumi MAY use its account for searches, entry details and character queries only at its API.
+- Secrets MUST stay in host memory or device-protected storage and MUST NOT enter save synchronization.
+- Only per-game NextMoe opt-in with tracking enabled MAY automatically upload a higher cumulative playtime.
+- VNDB notes MUST remain separate from reviews.
+
+### HOST-VNDB-8 Cross-device playtime
+
+**Rule**: Save sync MUST include cumulative and daily playtime by default for matching work keys. Disabling tracking or playtime sync on the device or excluding a game MUST suspend sharing for affected games. Each device MUST publish only its own counters over paired LAN or end-to-end encrypted cloud storage.
+**Applies to**: Launcher
+**Verification**: Test
+
+- Statistics MUST count each device once across transports and ignore older totals and invalid counters.
+- Imported counters MUST leave local sessions and third-party uploads unchanged.
+- A failed tracking change MUST leave the last saved setting in effect. Unreadable or unsupported sync state MUST prevent publication and MUST NOT be overwritten with defaults.
+- A game without a work key MAY store a sharing preference. It MUST wait for a work key before sharing.
+
+### HOST-UPDATE-1 Update check
+
+**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only the following destinations.
+**Applies to**: Launcher
+**Verification**: Test
+
+- VNDB pages
+- Bangumi subjects and the personal token page
+- NextMoe works on kungal.com and the NextMoe account authorization page
+- hitode-project repository, author and community pages
 
 ### HOST-UPDATE-2 Signed macOS in-app update
 

@@ -39,6 +39,8 @@
 //!      executable-fingerprint mismatches require explicit `CompatResolution`,
 //!      and single-set failures never abort other sets in the same game.
 
+pub(crate) mod history;
+
 use crate::library::{self, LibraryGame};
 use crate::save_archive::{
     SnapshotGroup, SnapshotRegistryGroup, is_safe_save_registry_key, is_unsafe_import_target,
@@ -139,6 +141,10 @@ pub struct SyncLocalState {
     pub version: u32,
     #[serde(default, skip_serializing_if = "SubtitlePreferences::is_empty")]
     subtitles: SubtitlePreferences,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    history: BTreeMap<String, history::Sharing>,
+    #[serde(default)]
+    history_preferences: library::play_history::Preferences,
     /// Explicit manual cross-device work-key overrides (`local_game_id -> work_key`).
     #[serde(default)]
     pub work_key_overrides: BTreeMap<String, String>,
@@ -335,16 +341,19 @@ fn lock_sync_state() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn load_sync_state_unlocked(data_dir: &Path) -> SyncLocalState {
-    let path = sync_state_path(data_dir);
-    if let Ok(bytes) = fs::read(&path)
-        && let Ok(state) = serde_json::from_slice::<SyncLocalState>(&bytes)
-    {
-        return state;
-    }
-    SyncLocalState {
-        version: SYNC_SCHEMA_VERSION,
-        ..SyncLocalState::default()
+fn load_sync_state_unlocked(data_dir: &Path) -> Result<SyncLocalState, String> {
+    // A missing file is the first run. Never replace unreadable preferences
+    // (including opt-outs) or publish a snapshot built from guessed defaults.
+    match fs::read(sync_state_path(data_dir)) {
+        Ok(bytes) => serde_json::from_slice::<SyncLocalState>(&bytes)
+            .ok()
+            .filter(|state| state.version == SYNC_SCHEMA_VERSION)
+            .ok_or_else(|| "sync-state".to_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SyncLocalState {
+            version: SYNC_SCHEMA_VERSION,
+            ..SyncLocalState::default()
+        }),
+        Err(_) => Err("sync-state".into()),
     }
 }
 
@@ -360,7 +369,7 @@ fn with_sync_state_mut<R>(
     f: impl FnOnce(&mut SyncLocalState) -> R,
 ) -> Result<R, String> {
     let _guard = lock_sync_state();
-    let mut state = load_sync_state_unlocked(data_dir);
+    let mut state = load_sync_state_unlocked(data_dir)?;
     let out = f(&mut state);
     save_sync_state_unlocked(data_dir, &state).map_err(|e| e.to_string())?;
     Ok(out)
@@ -456,7 +465,7 @@ pub fn rename_device_identity(data_dir: &Path, new_name: &str) -> Result<DeviceI
     Ok(identity)
 }
 
-pub fn load_sync_state(data_dir: &Path) -> SyncLocalState {
+pub fn load_sync_state(data_dir: &Path) -> Result<SyncLocalState, String> {
     let _guard = lock_sync_state();
     load_sync_state_unlocked(data_dir)
 }
@@ -781,6 +790,8 @@ pub struct DeviceHeadsDoc {
     pub version: u32,
     #[serde(default, skip_serializing_if = "SubtitlePreferences::is_empty")]
     pub(crate) subtitles: SubtitlePreferences,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) play_history: BTreeMap<String, history::Counters>,
     pub device_id: String,
     pub device_name: String,
     pub platform: String,
@@ -797,7 +808,7 @@ pub enum HeadFetchResult {
     NotFound,
     NotModified,
     Fetched {
-        doc: DeviceHeadsDoc,
+        doc: Box<DeviceHeadsDoc>,
         etag: Option<String>,
     },
 }
@@ -1952,7 +1963,7 @@ fn fetch_all_device_heads(
             && validate_device_heads(&doc, id).is_ok()
             && doc.seq >= newest
         {
-            head_cache.insert(key.clone(), CachedDeviceHeads { etag, doc });
+            head_cache.insert(key.clone(), CachedDeviceHeads { etag, doc: *doc });
         }
         if let Some(cached) = head_cache.get(&key) {
             docs.push(cached.doc.clone());
@@ -1974,6 +1985,7 @@ fn fetch_self_device_heads(
         HeadFetchResult::Fetched { doc, etag }
             if validate_device_heads(&doc, &identity.device_id).is_ok() && doc.seq >= prev_seq =>
         {
+            let doc = *doc;
             head_cache.insert(
                 ckey,
                 CachedDeviceHeads {
@@ -1991,6 +2003,7 @@ fn fetch_self_device_heads(
                     HeadFetchResult::Fetched { doc, etag }
                         if validate_device_heads(&doc, &identity.device_id).is_ok() =>
                     {
+                        let doc = *doc;
                         head_cache.insert(
                             ckey,
                             CachedDeviceHeads {
@@ -2027,6 +2040,7 @@ fn empty_device_heads(identity: &DeviceIdentity) -> DeviceHeadsDoc {
         seq: 0,
         updated_at: library::now(),
         subtitles: SubtitlePreferences::default(),
+        play_history: BTreeMap::new(),
         works: BTreeMap::new(),
     }
 }
@@ -2490,7 +2504,7 @@ fn phase1_collect_local(
         return Err("cannot sync saves while a game is running".into());
     }
     let identity = load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
-    let mut state_snapshot = load_sync_state(data_dir);
+    let mut state_snapshot = load_sync_state(data_dir)?;
 
     let Some(work_key) = resolve_work_key(
         game,
@@ -3708,6 +3722,7 @@ fn sync_game_once(
     let mut dirty_self_doc = false;
     for former in &snap.former_keys {
         dirty_self_doc |= self_doc.works.remove(former).is_some();
+        dirty_self_doc |= self_doc.play_history.remove(former).is_some();
     }
     // Moving to a new device copies the identity, and the old device may stay in
     // use, so the heads under this device's own name can be the other one's.
@@ -3776,6 +3791,12 @@ fn sync_game_once(
     let local = &working_state.subtitles;
     let shared = &mut self_doc.subtitles;
     if transport.protected() {
+        dirty_self_doc |= history::publish(
+            &working_state,
+            game,
+            &snap.work_key,
+            &mut self_doc.play_history,
+        );
         if let Some(game_settings) = local.games.get(&game.id) {
             if shared.games.get(&snap.work_key) != Some(game_settings)
                 || shared.global != local.global
@@ -3799,6 +3820,12 @@ fn sync_game_once(
         }
     }
 
+    if (!transport.protected() || !history::active(&working_state))
+        && !self_doc.play_history.is_empty()
+    {
+        self_doc.play_history.clear();
+        dirty_self_doc = true;
+    }
     for ssid in all_sync_ids {
         let local_set = snap.local_sets.get(&ssid);
         let remote_cands = remotes_by_sync_id.get(&ssid).cloned().unwrap_or_default();
@@ -3855,8 +3882,7 @@ fn sync_game_once(
     // publication records (otherwise offline tombstones could misclassify unpublished progress).
     let mut put = None;
     if dirty_self_doc && !transport.is_local_only() {
-        self_doc.seq = next_local_head_seq(data_dir, self_doc.seq)?;
-        self_doc.updated_at = library::now();
+        prepare_publication(data_dir, &mut self_doc, transport, &game.id, &snap.work_key)?;
         let seen = Seen::of(working_state.remote_head_cache.get(&self_ckey));
         put = Some(transport.put_device_heads(&self_doc, seen)?);
     }
@@ -3864,6 +3890,15 @@ fn sync_game_once(
     let head_published = matches!(put, Some(HeadPut::Written(_)));
 
     with_sync_state_mut(data_dir, |state| {
+        if transport.protected() {
+            history::receive(
+                state,
+                game,
+                &snap.work_key,
+                &remote_docs,
+                &snap.identity.device_id,
+            );
+        }
         for (k, v) in working_state.set_ancestors {
             state.set_ancestors.insert(k, v);
         }
@@ -4083,7 +4118,7 @@ pub fn resolve_conflict_core(
         } else {
             None
         };
-        (identity, local_rev, load_sync_state(data_dir))
+        (identity, local_rev, load_sync_state(data_dir)?)
     };
 
     // Phase 2 (unlocked): verify & unlock existing remote repo before any
@@ -4453,8 +4488,13 @@ pub fn resolve_conflict_core(
         fork_set_ids.push(forked_meta.set_id);
     }
 
-    self_doc.seq = next_local_head_seq(data_dir, self_doc.seq)?;
-    self_doc.updated_at = library::now();
+    prepare_publication(
+        data_dir,
+        &mut self_doc,
+        transport,
+        &game.id,
+        &conflict.work_key,
+    )?;
     let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
     let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
     let put = if transport.is_local_only() {
@@ -4548,7 +4588,7 @@ pub fn resolve_compat_mismatch_core(
                 )?
             };
 
-            let mut state_snap = load_sync_state(data_dir);
+            let mut state_snap = load_sync_state(data_dir)?;
             let mut self_doc =
                 fetch_self_device_heads(transport, &identity, &mut state_snap.remote_head_cache)?;
             let fork_recent = record_lineage_in_state(
@@ -4590,8 +4630,13 @@ pub fn resolve_compat_mismatch_core(
                         Vec::new(),
                     ),
                 );
-            self_doc.seq = next_local_head_seq(data_dir, self_doc.seq)?;
-            self_doc.updated_at = library::now();
+            prepare_publication(
+                data_dir,
+                &mut self_doc,
+                transport,
+                &game.id,
+                &mismatch.work_key,
+            )?;
             let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
             let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
             let put = if transport.is_local_only() {
@@ -4666,7 +4711,7 @@ pub fn resolve_compat_mismatch_core(
                 (meta, local_rev, mat)
             };
 
-            let mut state_snap = load_sync_state(data_dir);
+            let mut state_snap = load_sync_state(data_dir)?;
             let mut self_doc =
                 fetch_self_device_heads(transport, &identity, &mut state_snap.remote_head_cache)?;
             record_lineage_in_state(
@@ -4694,8 +4739,13 @@ pub fn resolve_compat_mismatch_core(
                         Vec::new(),
                     ),
                 );
-            self_doc.seq = next_local_head_seq(data_dir, self_doc.seq)?;
-            self_doc.updated_at = library::now();
+            prepare_publication(
+                data_dir,
+                &mut self_doc,
+                transport,
+                &game.id,
+                &mismatch.work_key,
+            )?;
             let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
             let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
             let put = if transport.is_local_only() {
@@ -4726,19 +4776,33 @@ pub fn resolve_compat_mismatch_core(
 
 /// Allocates the next monotonic device-head publish sequence number, ensuring
 /// active pushes and passive LAN head reads share one unified sequence space.
-pub(crate) fn next_local_head_seq(data_dir: &Path, floor: u64) -> Result<u64, String> {
-    let mut allocated = 1u64;
+fn prepare_publication(
+    data_dir: &Path,
+    doc: &mut DeviceHeadsDoc,
+    transport: &dyn SyncTransport,
+    game_id: &str,
+    work_key: &str,
+) -> Result<(), String> {
     with_sync_state_mut(data_dir, |state| {
-        allocated = state.local_head_seq.max(floor).saturating_add(1);
-        state.local_head_seq = allocated;
-    })?;
-    Ok(allocated)
+        // A user can opt out while blobs transfer. Conflict resolution can
+        // also start from a cached head that predates the current preferences.
+        if !transport.protected() || !history::active(state) {
+            doc.play_history.clear();
+        } else if state.history_preferences.excluded.contains(game_id) {
+            doc.play_history.remove(work_key);
+        }
+        state.local_head_seq = state.local_head_seq.max(doc.seq).saturating_add(1);
+        doc.seq = state.local_head_seq;
+        doc.updated_at = library::now();
+    })
 }
 
 /// Advances the persistent local head sequence when local saves change outside
 /// an active push so passive LAN peers observe a strictly newer head snapshot.
 pub(crate) fn bump_local_head_seq(data_dir: &Path) {
-    let _ = next_local_head_seq(data_dir, 0);
+    let _ = with_sync_state_mut(data_dir, |state| {
+        state.local_head_seq = state.local_head_seq.saturating_add(1);
+    });
 }
 
 /// Records a local tombstone when a non-default save set is intentionally deleted
@@ -4804,7 +4868,9 @@ pub(crate) fn store_cached_remote_revision(
 /// Deletes cached manifests that no known device names any more, so that the
 /// blobs of its past states can go. `grace` spares what arrived recently.
 pub(crate) fn drop_unnamed_revisions(data_dir: &Path, grace: Duration) {
-    let state = load_sync_state(data_dir);
+    let Ok(state) = load_sync_state(data_dir) else {
+        return;
+    };
     let mut named = BTreeSet::new();
     let cached = state.remote_head_cache.into_values().map(|c| c.doc);
     for doc in cached.chain(crate::sync_lan::inbox_docs(data_dir)) {
@@ -4866,9 +4932,10 @@ pub(crate) fn build_local_device_heads_doc(
 ) -> Result<DeviceHeadsDoc, String> {
     let _guard = saves::lock_profiles();
     let identity = load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?;
-    let state = load_sync_state(data_dir);
+    let state = load_sync_state(data_dir)?;
     let mut works: BTreeMap<String, BTreeMap<String, RemoteSetHead>> = BTreeMap::new();
     let mut latest_updated = identity.created_at;
+    let mut play_history = BTreeMap::new();
     let mut subtitles = SubtitlePreferences {
         global: state.subtitles.global.clone(),
         ..Default::default()
@@ -4878,6 +4945,7 @@ pub(crate) fn build_local_device_heads_doc(
         let Some(work_key) = resolve_work_key(game, &state, &identity.device_id, None) else {
             continue;
         };
+        history::publish(&state, game, &work_key, &mut play_history);
         if let Some(data) = state.subtitles.games.get(&game.id) {
             subtitles.games.insert(work_key.clone(), data.clone());
         }
@@ -4947,6 +5015,7 @@ pub(crate) fn build_local_device_heads_doc(
         seq: state.local_head_seq.max(1),
         updated_at: latest_updated,
         subtitles,
+        play_history,
         works,
     })
 }
@@ -4966,7 +5035,7 @@ pub(crate) fn load_local_remote_revision(
     }
     let _guard = saves::lock_profiles();
     let identity = load_or_create_device_identity(data_dir).ok()?;
-    let state = load_sync_state(data_dir);
+    let state = load_sync_state(data_dir).ok()?;
     for game in games {
         let Some(work_key) = resolve_work_key(game, &state, &identity.device_id, None) else {
             continue;
@@ -5044,7 +5113,9 @@ pub(crate) fn capture_active_head_after_run(
     let Ok(identity) = load_or_create_device_identity(data_dir) else {
         return;
     };
-    let state = load_sync_state(data_dir);
+    let Ok(state) = load_sync_state(data_dir) else {
+        return;
+    };
     let work_key = resolve_work_key(game, &state, &identity.device_id, None);
     let Ok(index) = ensure_game_sets(data_dir, &game.id, work_key) else {
         return;
@@ -5184,7 +5255,7 @@ mod tests {
                 return Ok(HeadFetchResult::NotModified);
             }
             Ok(HeadFetchResult::Fetched {
-                doc,
+                doc: Box::new(doc),
                 etag: Some(etag),
             })
         }
@@ -5586,14 +5657,14 @@ mod tests {
 
         *SYSTEM_DEVICE_NAME.lock().unwrap_or_else(|p| p.into_inner()) = prev_sys;
 
-        let state = load_sync_state(&dev.data_dir);
+        let state = load_sync_state(&dev.data_dir).unwrap();
         assert_eq!(
             resolve_work_key(&dev.game, &state, &id1.device_id, Some(&dev.game_dir)).as_deref(),
             Some("vndb:v42")
         );
 
         set_work_key_override(&dev.data_dir, &dev.game.id, Some("manual:custom_1")).unwrap();
-        let state = load_sync_state(&dev.data_dir);
+        let state = load_sync_state(&dev.data_dir).unwrap();
         assert_eq!(
             resolve_work_key(&dev.game, &state, &id1.device_id, Some(&dev.game_dir)).as_deref(),
             Some("manual:custom_1")
@@ -5602,7 +5673,7 @@ mod tests {
         set_work_key_override(&dev.data_dir, &dev.game.id, None).unwrap();
         let mut no_vndb = dev.game.clone();
         no_vndb.vndb = None;
-        let state = load_sync_state(&dev.data_dir);
+        let state = load_sync_state(&dev.data_dir).unwrap();
         let wk = resolve_work_key(&no_vndb, &state, &id1.device_id, Some(&dev.game_dir)).unwrap();
         assert!(wk.starts_with("exe:"));
 
@@ -5612,6 +5683,127 @@ mod tests {
         // Game-running guard blocks sync immediately.
         let remote = MemorySyncTransport::new();
         assert!(sync_game_core(&dev.game, &dev.roots(), &dev.reg, &remote, &|| true).is_err());
+    }
+
+    // spec: HOST-VNDB-8
+    #[test]
+    fn publication_checks_preferences_again_after_transfers() {
+        let mut dev = TestDevice::new("A", "a", Some("v100"), b"EXE", 932);
+        dev.game.play_seconds = 60;
+        let mut transport = MemorySyncTransport::new();
+        transport.id = "mem:protected".into();
+        let mut doc =
+            build_local_device_heads_doc(&dev.data_dir, std::slice::from_ref(&dev.game)).unwrap();
+        let key = doc.play_history.keys().next().unwrap().clone();
+        let mut cached = doc.clone();
+        with_sync_state_mut(&dev.data_dir, |state| {
+            state
+                .history_preferences
+                .excluded
+                .insert(dev.game.id.clone());
+        })
+        .unwrap();
+        prepare_publication(&dev.data_dir, &mut doc, &transport, &dev.game.id, &key).unwrap();
+        assert!(doc.play_history.is_empty());
+        with_sync_state_mut(&dev.data_dir, |state| {
+            state.history_preferences.disabled = true
+        })
+        .unwrap();
+        prepare_publication(&dev.data_dir, &mut cached, &transport, "other", "other").unwrap();
+        assert!(cached.play_history.is_empty());
+        assert!(cached.seq > doc.seq);
+    }
+
+    // spec: HOST-VNDB-8
+    #[test]
+    fn unreadable_sync_preferences_never_publish_or_overwrite_state() {
+        let mut dev = TestDevice::new("A", "a", Some("v100"), b"EXE", 932);
+        dev.game.play_seconds = 60;
+        let path = sync_state_path(&dev.data_dir);
+        let mut remote = MemorySyncTransport::new();
+        remote.id = "mem:protected".into();
+        with_sync_state_mut(&dev.data_dir, |s| s.history_preferences.disabled = true).unwrap();
+        let original = fs::read(&path).unwrap();
+        let broken = &original[..original.len() / 2];
+        fs::write(&path, broken).unwrap();
+        assert!(dev.sync(&remote).is_err());
+        assert!(
+            build_local_device_heads_doc(&dev.data_dir, std::slice::from_ref(&dev.game)).is_err()
+        );
+        assert!(with_sync_state_mut(&dev.data_dir, |_| ()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), broken);
+        assert!(remote.inner.lock().unwrap().heads.is_empty());
+        fs::write(&path, br#"{"version":999}"#).unwrap();
+        assert!(load_sync_state(&dev.data_dir).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(load_sync_state(&dev.data_dir).is_err());
+        fs::remove_dir(&path).unwrap();
+        assert!(
+            !load_sync_state(&dev.data_dir)
+                .unwrap()
+                .history_preferences
+                .disabled
+        );
+        fs::write(&path, original).unwrap();
+        let doc =
+            build_local_device_heads_doc(&dev.data_dir, std::slice::from_ref(&dev.game)).unwrap();
+        assert!(doc.play_history.is_empty());
+    }
+
+    // spec: HOST-VNDB-8
+    #[test]
+    fn history_defaults_on_is_protected_and_deduplicated() {
+        let mut remote = MemorySyncTransport::new();
+        let mut a = TestDevice::new("A", "a", Some("v100"), b"EXE", 932);
+        let b = TestDevice::new("B", "b", Some("v100"), b"EXE", 932);
+        a.game.play_seconds = 70;
+        a.game.daily.insert("2026-01-01".into(), 70);
+        with_sync_state_mut(&b.data_dir, |s| {
+            s.history_preferences.excluded.insert(b.game.id.clone());
+        })
+        .unwrap();
+        a.sync(&remote).unwrap();
+        assert!(
+            remote
+                .inner
+                .lock()
+                .unwrap()
+                .heads
+                .values()
+                .all(|(_, d)| d.play_history.is_empty())
+        );
+        remote.id = "mem:protected".into();
+        a.sync(&remote).unwrap();
+        b.sync(&remote).unwrap();
+        let mut shown = b.game.clone();
+        history::present(&b.data_dir, std::slice::from_mut(&mut shown));
+        assert_eq!(shown.play_seconds, 0);
+        with_sync_state_mut(&b.data_dir, |s| {
+            s.history_preferences.excluded.remove(&b.game.id);
+        })
+        .unwrap();
+        b.sync(&remote).unwrap();
+        b.sync(&remote).unwrap();
+        history::present(&b.data_dir, std::slice::from_mut(&mut shown));
+        assert_eq!(shown.play_seconds, 70);
+        assert_eq!(shown.daily["2026-01-01"], 70);
+        assert_eq!(b.game.play_seconds, 0);
+        with_sync_state_mut(&b.data_dir, |s| s.history_preferences.disabled = true).unwrap();
+        let mut hidden = b.game.clone();
+        history::present(&b.data_dir, std::slice::from_mut(&mut hidden));
+        assert_eq!(hidden.play_seconds, 0);
+        with_sync_state_mut(&a.data_dir, |s| s.history_preferences.disabled = true).unwrap();
+        a.sync(&remote).unwrap();
+        assert!(
+            remote
+                .inner
+                .lock()
+                .unwrap()
+                .heads
+                .values()
+                .all(|(_, d)| d.play_history.is_empty())
+        );
     }
 
     // spec: HOST-SAVE-8, HOST-OVL-11
@@ -6030,6 +6222,7 @@ mod tests {
             seq: 1,
             updated_at: 10,
             subtitles: SubtitlePreferences::default(),
+            play_history: BTreeMap::new(),
             works: BTreeMap::new(),
         };
         rogue_doc

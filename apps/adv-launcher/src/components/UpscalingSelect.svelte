@@ -2,10 +2,11 @@
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import type { CoverFilter, Filter } from "../lib/prefs.svelte";
-  let { value, inherit, coverModels = false, onpick }: {
+  let { value, inherit, coverModels = false, disabled = false, onpick }: {
     value: T | "inherit";
     inherit?: Filter;
     coverModels?: boolean;
+    disabled?: boolean;
     onpick: (value: T | "inherit") => void;
   } = $props();
   const baseOptions: { value: Filter; label: string }[] = [
@@ -32,7 +33,7 @@
 <label class="selw">
   <span class="sel-label">{label}</span>
   <Icon name="chevron-down" size={12} stroke={1.6} />
-  <select aria-label={t("超分辨率")} {value} onchange={(event) => onpick(event.currentTarget.value as T | "inherit")}>
+  <select {disabled} aria-label={t("超分辨率")} {value} onchange={(event) => onpick(event.currentTarget.value as T | "inherit")}>
     {#if inherit !== undefined}<option value="inherit">{t("跟随全局（{0}）", baseOptions.find((o) => o.value === inherit)?.label)}</option>{/if}
     {#each options as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
   </select>
@@ -44,8 +45,8 @@
     flex: 0 1 auto;
     min-width: 156px;
     max-width: 100%;
-    height: 32px;
-    padding: 0 10px 0 12px;
+    min-height: 32px;
+    padding: var(--label-gap) 10px var(--label-gap) 12px;
     box-sizing: border-box;
     display: inline-flex;
     align-items: center;
@@ -63,7 +64,7 @@
     border-radius: 99px;
     min-width: 0;
     padding-inline: 14px;
-    height: 36px;
+    min-height: 36px;
   }
   .selw:hover {
     background: var(--sel);
@@ -74,9 +75,7 @@
   }
   .sel-label {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .selw :global(svg) {
     flex: 0 0 auto;
@@ -92,7 +91,7 @@
     cursor: pointer;
   }
   :global(:root[data-device="phone"]) .selw {
-    height: 36px;
+    min-height: 36px;
     font-size: 14px;
   }
 </style>
