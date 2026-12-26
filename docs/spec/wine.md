@@ -24,7 +24,7 @@ This spec covers the Wine userland stack. `adv-wineserver` runs Wine's server in
 ### WINE-SRC-4 Userland patches
 
 **Rule**: The Wine distribution MUST build from the pinned release source with only `tools/wine/patches` applied. kernel32's `VirtualProtect`, `VirtualQuery`, `FlushInstructionCache` and exception-filter thunks MUST NOT share a page with its other import thunks.
-At i386 startup, static TLS slot zero MUST hold the main image's template if it declares one. Otherwise it holds kernelbase's CRT template with its initial epoch set to `INT32_MIN`.
+At i386 startup, TLS slot zero MUST hold the main image's static template if present, otherwise kernelbase's CRT template with initial epoch `INT32_MIN`.
 **Verification**: Test
 
 ### WINE-SRC-5 Hot-patch prologue
@@ -38,6 +38,18 @@ At i386 startup, static TLS slot zero MUST hold the main image's template if it 
 **Verification**: Test
 
 Current Windows, like Clang-built Wine, fills the slack with `0xcc`. Older Windows filled it with `0x90`. Some old hooks accept nothing else: they read the slack, refuse it, and the game crashes later. A hook that accepts `0xcc` patches the slack it reads, so a crash after it starts no copy. Nor does a crash that read no slack. The first data read of a page holding untouched slack notes what it reads. A crash is an unhandled exception, or a process ending itself with an error status, and the session continues with the copy. The prefix's `.hitode-hotpatch` keeps the choice ([`hotpatch`](../../crates/adv-nt/src/hotpatch.rs)).
+
+### WINE-SRC-7 Static TLS vectors
+
+**Rule**: The i386 TLS vector MUST report its slot capacity two words before slot zero. A thread skipping loader initialization MUST start with a null TLS pointer. The desktop MUST allocate a private vector on the process heap with the caller's capacity before calling user32.
+**Verification**: Test
+
+### WINE-SRC-8 Module indexes
+
+**Rule**: The i386 module base address tree MUST reside in ntdll's `.data` section. The inverted function table in `.mrdata` MUST stay read-only between updates and list ntdll first, then other images by base address. The loader MUST register each image's exception metadata on load and remove it on unload or failed import resolution.
+**Verification**: Test
+
+For a nonempty load configuration directory, the structure's own size determines whether it contains the SafeSEH fields. The directory size can be 64 bytes.
 
 ## Server
 
@@ -336,7 +348,7 @@ Other windows follow WINE-GFX-10.
 **Rule**: When win32u starts explorer for its desktop, the process MUST NOT start. A new thread that skips the loader MUST instead create the desktop and message windows as explorer's desktop thread does, then dispatch their messages. The caller MUST return once the desktop is shown over the virtual screen, and showing it MUST NOT activate it.
 **Verification**: Test
 
-Before calling user32, the desktop thread MUST receive private static TLS blocks with template data and zero fill. DLLs receive no thread attach callbacks. The desktop answers sent messages whatever the process's own threads do. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
+Explorer's desktop thread enters the driver directly, outside the game's `RtlUserThreadStart` hooks. Before calling user32, the desktop thread MUST receive private static TLS blocks with template data and zero fill. DLLs receive no thread attach callbacks. The desktop answers sent messages whatever the process's own threads do. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 
@@ -450,6 +462,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 **Rule**: A top-level dialog MUST show natively only while every shown control in it has a native kind from the list below. Otherwise the whole dialog MUST stay its own painting as a plane (WINE-GFX-10). A control MUST show only while its parents show.
 **Verification**: Test
+
+The host reads parents and styles first. It skips layout, font and control queries under a hidden top-level window identified in the same thread's snapshot. It still reads the window's identity, title, drawing area size and detached menu (WINE-UI-9). It reads the controls again when the window shows (WINE-UI-7).
 
 - Buttons, labels, frames, edits, combo boxes, list boxes, trackbars, status bars and progress bars.
 - Read-only text of many lines, read whole up to 65536 UTF-16 units.
@@ -742,8 +756,20 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 
 ### WINE-AUD-11 Remaining Wine exports
 
-**Rule**: The WinMM image MUST retain Wine 11's export names and ordinals. Unimplemented exports MUST call the original Wine module, loadable under a second name. Wine MCI wave playback MUST reach native wave output.
-`timeGetTime` MUST use the machine clock and its shared clock-poll admission. After a successful `OpenDriver`, WinMM MUST pin each verified distribution `.acm` module for the process lifetime. Wine MUST still open and close each driver instance and stream. This intentionally extends Windows 11's ADPCM stream residency to direct `OpenDriver` calls, where Windows can unload the driver on `CloseDriver`.
+**Rule**: The WinMM images MUST retain Wine 11 export names and ordinals. The time, mme and misc API-set contracts MUST resolve to `winmmbase.dll` for application-local WinMM imports. A contract's last version number MUST NOT affect that resolution.
+Native forwarding MUST bind imports through the entering image, and callbacks MUST retain that image across guest-thread dispatch. `winmmbase.dll!OpenDriver` MUST delegate to the original Wine module.
+**Verification**: Test
+**Basis**: Wine 11 `dlls/winmm/winmm.spec`.
+
+### WINE-AUD-14 WinMM fallback and clock
+
+**Rule**: Other unimplemented exports MUST call the original Wine module under a second name. Wine MCI wave playback MUST reach native wave output. `timeGetTime` MUST use the machine clock and shared clock-poll admission.
+**Verification**: Test
+**Basis**: Wine 11 `dlls/winmm/winmm.spec`.
+
+### WINE-AUD-15 WinMM driver residency
+
+**Rule**: After successful `OpenDriver`, WinMM MUST pin each verified distribution `.acm` module for the process lifetime. Wine MUST open and close each driver instance and stream.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/winmm.spec`.
 
