@@ -1360,6 +1360,89 @@ pub struct Sides {
     there: u64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrentOrigin {
+    server_id: String,
+    path: String,
+    save_path: Option<String>,
+}
+
+fn origin_path(origin: &Origin, copy_root: &Path, folder: &Path) -> Result<String, String> {
+    let relative = folder
+        .strip_prefix(copy_root)
+        .map_err(|_| "network_missing")?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let suffix = if relative == origin.folder {
+        ""
+    } else {
+        relative
+            .strip_prefix(&(origin.folder.clone() + "/"))
+            .ok_or_else(|| "network_missing".to_owned())?
+    };
+    Ok(if suffix.is_empty() {
+        origin.path.clone()
+    } else {
+        join(&origin.path, suffix)
+    })
+}
+
+#[tauri::command]
+pub async fn network_current_origin(
+    app: AppHandle,
+    game_id: String,
+) -> Reply<Option<CurrentOrigin>> {
+    blocking(move || {
+        let home = Home::of(&app)?;
+        let game = save_sets::lookup_game(&app, &game_id)?;
+        let folder = game.folder.canonicalize().map_err(text)?;
+        let Some((copy, origin)) = copy_of(&home, &folder).map_err(text)? else {
+            return Ok(None);
+        };
+        let copy_root = home.imports().join(&copy).canonicalize().map_err(text)?;
+        let Ok(server) = home.server(&origin.server) else {
+            return Ok(None);
+        };
+        if server.kind != super::Kind::Smb {
+            return Ok(None);
+        }
+        let path = origin_path(&origin, &copy_root, &folder)?;
+        let mut candidates = BTreeSet::new();
+        if let Some(meta) = save_sets::load_existing_active_set_meta(&home.0, &game.id) {
+            for location in meta.profile.locations.iter().filter(in_folder) {
+                if location.kind == LocationKind::Directory
+                    && super::valid_remote_path(&location.path, false)
+                {
+                    candidates.insert(join(&path, &location.path));
+                }
+            }
+        }
+        let save_path = if candidates.len() == 1 {
+            candidates.into_iter().next().filter(|candidate| {
+                home.connect_server(&server)
+                    .and_then(|remote| {
+                        let mut remaining = super::MAX_IMPORT_ENTRIES;
+                        remote.list_for_import(
+                            candidate,
+                            &mut remaining,
+                            &std::sync::atomic::AtomicBool::new(false),
+                        )
+                    })
+                    .is_ok()
+            })
+        } else {
+            None
+        };
+        Ok(Some(CurrentOrigin {
+            server_id: origin.server,
+            path,
+            save_path,
+        }))
+    })
+    .await
+}
+
 fn copy_with(app: &AppHandle, home: &Home, game: &str) -> Reply<(String, Origin)> {
     let folder = save_sets::lookup_game(app, game)?.folder;
     let folder = folder.canonicalize().map_err(text)?;

@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { t } from "../lib/i18n.svelte";
+  import { initialSmbPath, network } from "../lib/network.svelte";
   import { nav } from "../lib/nav.svelte";
   import Icon from "./Icon.svelte";
   import { storageSize } from "../lib/storage";
@@ -31,8 +33,28 @@
   let plan = $state<ImportPlan | null>(null);
   let loading = $state(false);
   let running = $state(false);
+  function releaseStage() {
+    const path = stagedPath;
+    stagedPath = null;
+    if (path) void network.releaseImportStage(path).catch(() => {});
+  }
+
+  function close() {
+    if (running) return;
+    invalidateSource();
+    onclose();
+  }
+
+  onDestroy(() => {
+    destroyed = true;
+    cancelDownload();
+    importGeneration++;
+    browseGeneration++;
+    if (!running) releaseStage();
+  });
+
   $effect(() => nav.onBack(() => {
-    if (!running) onclose();
+    close();
     return true;
   }));
   let error = $state("");
@@ -41,51 +63,126 @@
   let selectedRegs = $state<Record<string, boolean>>({});
 
   let asNewSet = $state(true);
+  let confirmedActiveWrite = $state(false);
   let newSetName = $state("");
   let revertAfterRun = $state(false);
   let mode = $state<ImportMode>("replace");
+  let pullingRemote = $state(false);
+  let downloadTask: string | null = null;
+
+  function cancelDownload() {
+    const task = downloadTask;
+    downloadTask = null;
+    if (task) void network.cancelImportStage(task).catch(() => {});
+  }
+  let remoteServer = $state("");
+  let remotePath = $state("");
+  let remoteChildren = $state<{ name: string; directory: boolean; size: number }[]>([]);
+  let browsingRemote = $state(false);
+  let browseGeneration = 0;
+  let stagedPath = $state<string | null>(null);
+  let isRemoteSource = $derived(stagedPath !== null);
+  let importGeneration = 0;
+  let destroyed = false;
+  const sourceBusy = $derived(loading || pullingRemote || running);
+
+  function invalidateSource() {
+    cancelDownload();
+    importGeneration++;
+    plan = null;
+    paths = [];
+    loading = false;
+    pullingRemote = false;
+    releaseStage();
+  }
+
+  function resetBrowse() {
+    browseGeneration++;
+    browsingRemote = false;
+    remoteChildren = [];
+  }
+
+  function changeRemoteSource(server: string, path: string) {
+    if (server === remoteServer && path === remotePath) return;
+    invalidateSource();
+    resetBrowse();
+    remoteServer = server;
+    remotePath = path;
+  }
 
   let editingTarget = $state(false);
   let overrideAnchor = $state<Anchor>("gameDir");
   let overridePath = $state("");
   let overrideKind = $state<LocationKind>("directory");
+  let previewOverride = $state<{ overrideAnchor: Anchor | null; overridePath: string | null; overrideKind: LocationKind | null }>({
+    overrideAnchor: null, overridePath: null, overrideKind: null,
+  });
+  let previewDraft = $state("");
+  let previewSetId = $state("");
+  const targetDraft = $derived(JSON.stringify([overrideAnchor, overridePath.trim(), overrideKind]));
 
   const ANCHORS: Anchor[] = ["gameDir", "userProfile", "programData", "programFiles", "driveCRoot"];
 
+  let currentOrigin = $state<{ serverId: string; path: string; savePath: string | null } | null>(null);
+  const atGameRoot = $derived(currentOrigin !== null && remoteServer === currentOrigin.serverId && remotePath.trim() === currentOrigin.path);
+  $effect(() => {
+    const generation = importGeneration;
+    const id = gameId;
+    let live = true;
+    void network.load().catch(() => {});
+    void network.currentOrigin(id).then((origin) => {
+      if (!live) return;
+      currentOrigin = origin;
+      if (generation === importGeneration && !remoteServer && !remotePath && !sourceBusy && !paths.length) {
+        useCurrentOrigin();
+      }
+    }).catch(() => {});
+    return () => { live = false; };
+  });
   const sourceLabel = $derived.by(() => {
     if (!paths.length) return "";
-    const first = paths[0] ?? "";
+    const first = isRemoteSource ? remotePath : paths[0] ?? "";
     const name = first.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? first;
     return paths.length > 1 ? t("{0} 等 {1} 项", name, paths.length) : name;
   });
 
   const needsTarget = $derived(plan?.confidence === "needsTarget");
   const canExecute = $derived.by(() => {
-    if (!plan || running || loading) return false;
-    if (needsTarget && !overridePath.trim()) return false;
+    if (!plan || sourceBusy || browsingRemote || needsTarget || targetDraft !== previewDraft) return false;
+    if (isRemoteSource && !asNewSet && !confirmedActiveWrite) return false;
     const anyFile = plan.entries.some((f) => selectedFiles[f.sourceRel]);
-    const anyReg = plan.regFiles.some((r) => selectedRegs[r.sourceRel]);
+    const anyReg = !(isRemoteSource && asNewSet) && plan.regFiles.some((r) => selectedRegs[r.sourceRel]);
     return anyFile || anyReg;
   });
 
-  async function loadPreview(nextPaths: string[], useOverride: boolean) {
+  async function loadPreview(nextPaths: string[], useOverride: boolean, generation = ++importGeneration) {
     loading = true;
+    if (!useOverride) plan = null;
+    previewDraft = "";
+    confirmedActiveWrite = false;
     error = "";
+    const path = useOverride ? overridePath.trim() : "";
+    const requestedTarget = {
+      overrideAnchor: path ? overrideAnchor : null,
+      overridePath: path || null,
+      overrideKind: path ? overrideKind : null,
+    };
     try {
-      const nextPlan = await previewImport(gameId, nextPaths, {
-        setId: activeSetId,
-        overrideAnchor: useOverride && overridePath.trim() ? overrideAnchor : null,
-        overridePath: useOverride && overridePath.trim() ? overridePath.trim() : null,
-        overrideKind: useOverride && overridePath.trim() ? overrideKind : null,
-      });
+      const setId = activeSetId;
+      const nextPlan = await previewImport(gameId, nextPaths, { setId, ...requestedTarget });
+      if (generation !== importGeneration) return;
       plan = nextPlan;
       mode = nextPlan.suggestedMode;
       if (!newSetName.trim() || !useOverride) {
-        newSetName = defaultImportSetName(nextPlan, nextPaths);
+        newSetName = defaultImportSetName(nextPlan, isRemoteSource ? [remotePath] : nextPaths);
       }
       if (nextPlan.targetAnchor) overrideAnchor = nextPlan.targetAnchor;
       if (nextPlan.targetPath) overridePath = nextPlan.targetPath;
       if (nextPlan.targetKind) overrideKind = nextPlan.targetKind;
+      confirmedActiveWrite = false;
+      previewOverride = requestedTarget;
+      previewSetId = setId;
+      previewDraft = targetDraft;
       editingTarget = nextPlan.confidence === "needsTarget";
 
       const fileMap: Record<string, boolean> = {};
@@ -96,42 +193,111 @@
       for (const r of nextPlan.regFiles) regMap[r.sourceRel] = r.selected;
       selectedRegs = regMap;
     } catch (e) {
-      error = String(e);
+      if (generation === importGeneration) {
+        error = String(e);
+        if (stagedPath && !useOverride) invalidateSource();
+      }
     } finally {
-      loading = false;
+      if (generation === importGeneration) loading = false;
     }
   }
 
   async function pickSource(folder: boolean) {
+    if (sourceBusy || browsingRemote) return;
+    const generation = ++importGeneration;
+    loading = true;
     error = "";
     try {
       const picked = await pickImportSources(folder);
-      if (!picked.length) return;
+      if (generation !== importGeneration || !picked.length) return;
+      releaseStage();
       paths = picked;
       overridePath = "";
       newSetName = "";
-      await loadPreview(picked, false);
+      await loadPreview(picked, false, generation);
     } catch (e) {
-      error = String(e);
+      if (generation === importGeneration) error = String(e);
+    } finally {
+      if (generation === importGeneration) loading = false;
+    }
+  }
+
+  function useCurrentOrigin() {
+    if (!currentOrigin?.serverId) return;
+    changeRemoteSource(currentOrigin.serverId, currentOrigin.savePath ?? currentOrigin.path);
+    if (!currentOrigin.savePath) void browseRemote();
+  }
+
+  async function browseRemote(path = remotePath.trim()) {
+    if (!remoteServer || sourceBusy) return;
+    changeRemoteSource(remoteServer, path);
+    const generation = ++browseGeneration;
+    browsingRemote = true;
+    error = "";
+    try {
+      const listed = await network.browse(remoteServer, path, true);
+      if (generation !== browseGeneration) return;
+      remoteChildren = listed;
+    } catch (e) {
+      if (generation === browseGeneration) error = String(e);
+    } finally {
+      if (generation === browseGeneration) browsingRemote = false;
+    }
+  }
+
+  async function pullRemote() {
+    const server = remoteServer;
+    const path = remotePath.trim();
+    if (!server || !path || sourceBusy || browsingRemote || atGameRoot) return;
+    invalidateSource();
+    const generation = importGeneration;
+    pullingRemote = true;
+    error = "";
+    const task = crypto.randomUUID();
+    downloadTask = task;
+    try {
+      const staged = await network.stageForImport(server, path, task);
+      if (generation !== importGeneration) {
+        await network.releaseImportStage(staged).catch(() => {});
+        return;
+      }
+      if (!staged) throw new Error(t("远端存档下载失败"));
+      stagedPath = staged;
+      paths = [staged];
+      overridePath = "";
+      newSetName = "";
+      asNewSet = true;
+      revertAfterRun = false;
+      await loadPreview(paths, false, generation);
+    } catch (e) {
+      if (generation === importGeneration) error = String(e);
+    } finally {
+      if (downloadTask === task) downloadTask = null;
+      if (generation === importGeneration) pullingRemote = false;
     }
   }
 
   async function pickTargetFolder() {
+    if (sourceBusy || browsingRemote) return;
+    const generation = ++importGeneration;
+    loading = true;
     error = "";
     try {
       const resolved = await pickSaveLocation(gameId);
-      if (!resolved) return;
+      if (generation !== importGeneration || !resolved) return;
       overrideAnchor = resolved.anchor;
       overridePath = resolved.path;
       overrideKind = resolved.kind;
-      if (paths.length) await loadPreview(paths, true);
+      if (paths.length) await loadPreview(paths, true, generation);
     } catch (e) {
-      error = String(e);
+      if (generation === importGeneration) error = String(e);
+    } finally {
+      if (generation === importGeneration) loading = false;
     }
   }
 
   async function applyManualTarget() {
-    if (!paths.length || !overridePath.trim()) return;
+    if (sourceBusy || browsingRemote || !paths.length || !overridePath.trim()) return;
     await loadPreview(paths, true);
   }
 
@@ -146,28 +312,31 @@
       const chosenRegs = plan.regFiles
         .filter((r) => selectedRegs[r.sourceRel])
         .map((r) => r.sourceRel);
-      const hasOverride = !!overridePath.trim() && (editingTarget || needsTarget);
       await executeImport(gameId, {
         paths,
         targetSetId: asNewSet ? null : activeSetId,
         createNewSetName: asNewSet ? (newSetName.trim() || t("导入存档")) : null,
-        switchToNewSet: asNewSet,
-        revertAfterRun: asNewSet && revertAfterRun,
+        switchToNewSet: asNewSet && !isRemoteSource,
+        revertAfterRun: asNewSet && !isRemoteSource && revertAfterRun,
         mode: asNewSet ? "replace" : mode,
-        overrideAnchor: hasOverride ? overrideAnchor : null,
-        overridePath: hasOverride ? overridePath.trim() : null,
-        overrideKind: hasOverride ? overrideKind : null,
+        ...previewOverride,
         overrideStripPrefix: plan.stripPrefix,
         selectedFiles: chosenFiles,
-        selectedRegFiles: chosenRegs,
+        selectedRegFiles: isRemoteSource && asNewSet ? [] : chosenRegs,
         allowEmptyOverwrite: false,
+      }, {
+        setId: previewSetId,
+        destinations: Object.fromEntries(plan.entries.filter((f) => selectedFiles[f.sourceRel])
+          .map((f) => [f.sourceRel, [f.destAnchor, f.destPath]])),
       });
       await onimported();
+      releaseStage();
       onclose();
     } catch (e) {
       error = String(e);
     } finally {
       running = false;
+      if (destroyed) releaseStage();
     }
   }
 </script>
@@ -178,7 +347,7 @@
       <h2>{t("导入存档")}</h2>
       {#if sourceLabel}<div class="mono ellipsis">{sourceLabel}</div>{/if}
     </div>
-    <button class="icon-btn" aria-label={t("关闭")} onclick={onclose} disabled={running}>
+    <button class="icon-btn" aria-label={t("关闭")} onclick={close} disabled={running}>
       <Icon name="close" stroke={1.5} />
     </button>
   </div>
@@ -187,11 +356,47 @@
     {#if error}<p class="err" role="alert">{error}</p>{/if}
 
     <div class="pick-row">
-      <button class="secondary" disabled={loading || running} onclick={() => void pickSource(false)}>
+      <button class="secondary" disabled={loading || running || pullingRemote} onclick={() => void pickSource(false)}>
         {t("选择文件…")}
       </button>
-      <button class="quiet" disabled={loading || running} onclick={() => void pickSource(true)}>
+      <button class="quiet" disabled={loading || running || pullingRemote} onclick={() => void pickSource(true)}>
         {t("选择存档文件夹…")}
+      </button>
+    </div>
+    <div class="remote-pull">
+      <select value={remoteServer} disabled={running} onchange={(event) => {
+        const id = event.currentTarget.value;
+        const server = network.servers.find((s) => s.id === id);
+        changeRemoteSource(id, server ? initialSmbPath(server).join("/") : "");
+        if (server) void browseRemote();
+      }} aria-label={t("SMB 服务器")}>
+        <option value="">{t("选择 SMB 服务器")}</option>
+        {#each network.servers.filter((s) => s.kind === "smb") as server (server.id)}
+          <option value={server.id}>{server.name}</option>
+        {/each}
+      </select>
+      <input value={remotePath} disabled={running} oninput={(event) => changeRemoteSource(remoteServer, event.currentTarget.value)} placeholder={t("远端存档文件夹，如 saves/game1")} />
+      <button class="quiet" disabled={loading || running || pullingRemote || browsingRemote || !remoteServer} onclick={() => void browseRemote()}>
+        {browsingRemote ? t("正在浏览…") : t("浏览")}
+      </button>
+      {#if currentOrigin?.serverId}
+        <button class="quiet" disabled={loading || running || pullingRemote || browsingRemote} onclick={useCurrentOrigin}>{t("使用当前游戏来源")}</button>
+      {/if}
+      {#if remoteServer && (remotePath.trim() || remoteChildren.length)}
+        <div class="remote-list">
+          {#if remotePath.trim()}<button class="quiet sm" disabled={sourceBusy} onclick={() => void browseRemote(remotePath.trim().split("/").slice(0, -1).join("/"))}>{t("返回上级")}</button>{/if}
+          {#each remoteChildren as child (child.name)}
+            {#if child.directory}
+              <button class="quiet remote-child" onclick={() => void browseRemote(remotePath.trim() ? `${remotePath.trim()}/${child.name}` : child.name)}>
+                <Icon name="folder" size={15} />{child.name}
+              </button>
+            {/if}
+          {/each}
+        </div>
+      {/if}
+      {#if atGameRoot}<p class="muted">{t("请选择存档子目录，不会下载整个游戏目录。")}</p>{/if}
+      <button class="quiet" disabled={sourceBusy || browsingRemote || atGameRoot || !remoteServer || !remotePath.trim()} onclick={() => void pullRemote()}>
+        {pullingRemote ? t("正在下载…") : t("从 SMB 读取")}
       </button>
     </div>
 
@@ -273,8 +478,8 @@
             <label class="item">
               <input
                 type="checkbox"
-                checked={!!selectedRegs[r.sourceRel]}
-                disabled={r.keys.length === 0}
+                checked={!(isRemoteSource && asNewSet) && !!selectedRegs[r.sourceRel]}
+                disabled={running || (isRemoteSource && asNewSet) || r.keys.length === 0}
                 onchange={(e) => {
                   selectedRegs = { ...selectedRegs, [r.sourceRel]: e.currentTarget.checked };
                 }}
@@ -294,7 +499,7 @@
       <div class="sec">
         <label class="row check-row">
           <span>{t("导入为新存档集")}</span>
-          <input type="checkbox" bind:checked={asNewSet} />
+          <input type="checkbox" bind:checked={asNewSet} disabled={running} onchange={() => { confirmedActiveWrite = false; }} />
         </label>
         {#if asNewSet}
           <div class="row">
@@ -303,11 +508,19 @@
               <input type="text" bind:value={newSetName} placeholder={t("导入存档")} />
             </div>
           </div>
-          <label class="row check-row">
-            <span>{t("仅本次游玩，退出后自动还原")}</span>
-            <input type="checkbox" bind:checked={revertAfterRun} />
-          </label>
+          {#if !isRemoteSource}
+            <label class="row check-row">
+              <span>{t("仅本次游玩，退出后自动还原")}</span>
+              <input type="checkbox" bind:checked={revertAfterRun} disabled={running} />
+            </label>
+          {/if}
         {:else}
+          {#if isRemoteSource}
+            <label class="row check-row">
+              <span>{t("我确认写入当前存档集（导入前会先备份）")}</span>
+              <input type="checkbox" bind:checked={confirmedActiveWrite} disabled={running} />
+            </label>
+          {/if}
           <div class="row">
             <span class="lbl">{t("写入模式")}</span>
             <div class="seg mode-seg" {@attach segGlide}>
@@ -319,7 +532,7 @@
       </div>
 
       <div class="foot">
-        <button class="quiet" onclick={onclose} disabled={running}>{t("取消")}</button>
+        <button class="quiet" onclick={close} disabled={running}>{t("取消")}</button>
         <button class="primary" disabled={!canExecute} onclick={() => void submit()}>
           {running ? t("正在导入…") : t("导入")}
         </button>
@@ -329,6 +542,14 @@
 </div>
 
 <style>
+  .remote-list {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+  }
+  .remote-child { display: inline-flex; align-items: center; gap: 5px; }
   .imp {
     display: flex;
     flex-direction: column;
@@ -355,6 +576,9 @@
     flex-direction: column;
     gap: 16px;
   }
+  .remote-pull { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .remote-pull select, .remote-pull input { min-width: 180px; }
+
   .pick-row {
     display: flex;
     flex-wrap: wrap;

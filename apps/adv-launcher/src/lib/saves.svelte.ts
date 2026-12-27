@@ -1172,6 +1172,7 @@ export async function previewImport(
 export async function executeImport(
   gameId: string,
   request: ExecuteImportRequest,
+  confirmed?: { setId: string; destinations: Record<string, [Anchor, string]> },
 ): Promise<ImportResult> {
   if (!inTauri) {
     const st = getPreviewState(gameId);
@@ -1222,7 +1223,7 @@ export async function executeImport(
   }
   return call<ImportResult>(
     "save_import_execute",
-    { gameId, request },
+    { gameId, request, confirmed: confirmed ?? null },
     {
       setId: "set_main",
       revId: "rev_1",

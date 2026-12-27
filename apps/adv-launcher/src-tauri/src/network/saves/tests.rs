@@ -6,6 +6,23 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, Weak};
 
+#[test]
+fn current_origin_appends_copy_subfolder_to_remote_origin() {
+    let origin = Origin {
+        server: "nas".into(),
+        path: "games/collection".into(),
+        folder: "visual-novel".into(),
+        last_used: 0,
+        unfinished: None,
+    };
+    let copy_root = Path::new("/imports/copy");
+    let folder = copy_root.join("visual-novel/extra");
+    assert_eq!(
+        origin_path(&origin, copy_root, &folder).unwrap(),
+        "games/collection/extra"
+    );
+}
+
 /// A PC's folder in memory, whose failures the test controls.
 #[derive(Default)]
 struct Pc {

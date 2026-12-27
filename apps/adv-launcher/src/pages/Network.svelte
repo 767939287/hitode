@@ -8,6 +8,7 @@
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
   import {
+    initialSmbPath,
     isCancelled,
     network,
     networkError,
@@ -111,7 +112,7 @@
   function enter(target: Server) {
     server = target;
     view = "browse";
-    open([]);
+    open(initialSmbPath(target));
   }
 
   function open(next: string[]) {
@@ -212,11 +213,16 @@
     <p role="status">{progress}</p>
     <div class="acts"><button class="secondary" onclick={() => network.cancel()}>{t("取消")}</button></div>
   {:else}
-    {#if path.length > 1}<p class="mono sub">{[server?.name, ...path].join(" / ")}</p>{/if}
+    {#if path.length}<p class="mono sub">{[server?.name, ...path].join(" / ")}</p>{/if}
+    {#if server?.kind === "smb" && path.length && !busy}
+      <button class="quiet" onclick={() => open([])}>{t("返回共享列表")}</button>
+    {/if}
     {#if busy}
       <p role="status" class="sub">{t("正在读取文件夹…")}</p>
     {:else if problem}
-      <div class="acts"><button class="secondary" onclick={() => open(path)}>{t("再试一次")}</button></div>
+      <div class="acts">
+        <button class="secondary" onclick={() => open(path)}>{t("再试一次")}</button>
+      </div>
     {:else}
       {#each children as child (child.name)}
         <div class="row">

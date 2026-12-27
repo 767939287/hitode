@@ -13,6 +13,12 @@ export interface Server {
   allowHttp: boolean;
 }
 
+export function initialSmbPath(target: Server): string[] {
+  if (target.kind !== "smb") return [];
+  const [, ...parts] = target.address.trim().replace(/^smb:\/\//i, "").replace(/\/+$/, "").split("/");
+  return parts;
+}
+
 export interface ServerChild {
   name: string;
   directory: boolean;
@@ -29,6 +35,7 @@ export interface NetworkGame {
   /** The managed copy's id. */
   id: string;
   server: string | null;
+  serverId: string | null;
   path: string;
   cached: number;
   total: number;
@@ -124,7 +131,7 @@ class Network {
   limit = $state(512 * MB);
   clearAfterPlay = $state(false);
   games = $state<NetworkGame[]>(preview ? [
-    { id: "star-island", server: "NAS", path: "games/Star Island", cached: 380 * MB, total: 3482 * MB, kept: false, offline: false,
+    { id: "star-island", server: "NAS", serverId: "nas", path: "games/Star Island", cached: 380 * MB, total: 3482 * MB, kept: false, offline: false,
       saves: [{ gameId: "star-island", sync: true, trouble: null, elsewhere: false }] },
   ] : []);
   /** Set while the running game waits noticeably for its server. */
@@ -171,8 +178,24 @@ class Network {
     await this.load();
   }
 
-  browse(server: string, path: string): Promise<ServerChild[]> {
-    return call("network_browse", { server, path }, PREVIEW_CHILDREN);
+  browse(server: string, path: string, forImport = false): Promise<ServerChild[]> {
+    return call("network_browse", { server, path, forImport }, PREVIEW_CHILDREN);
+  }
+
+  stageForImport(server: string, path: string, task: string): Promise<string> {
+    return call("network_stage_for_import", { server, path, task }, "");
+  }
+
+  cancelImportStage(task: string): Promise<void> {
+    return call("network_cancel_import_stage", { task }, undefined);
+  }
+
+  releaseImportStage(path: string): Promise<void> {
+    return call("network_release_import_stage", { path }, undefined);
+  }
+
+  currentOrigin(gameId: string): Promise<{ serverId: string; path: string; savePath: string | null } | null> {
+    return call("network_current_origin", { gameId }, null);
   }
 
   /** Servers that announce SMB on this network; phones only. */

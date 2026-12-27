@@ -97,25 +97,38 @@ fn version(size: u64, modified: smb2::pack::FileTime) -> Version {
     }
 }
 
+pub(super) fn parse_address(address: &str) -> Result<(String, &str), Failure> {
+    let address = address.trim();
+    let address = if address
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("smb://"))
+    {
+        &address[6..]
+    } else {
+        address
+    };
+    let (host, root) = address.split_once('/').unwrap_or((address, ""));
+    let root = root.trim_end_matches('/');
+    if host.is_empty() || host.contains(['\\', '\0']) || !super::valid_remote_path(root, true) {
+        return Err(Failure::Address("invalid SMB address".into()));
+    }
+    // A bare IPv6 address holds colons of its own.
+    let addr = match host.rsplit_once(':') {
+        Some((host, port)) if host.ends_with(']') && port.parse::<u16>().is_ok() => {
+            host.to_owned() + ":" + port
+        }
+        Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
+            host.to_owned() + ":" + port
+        }
+        _ if host.contains(':') && !host.starts_with('[') => format!("[{host}]:445"),
+        _ => format!("{host}:445"),
+    };
+    Ok((addr, root))
+}
+
 impl Smb {
     pub fn new(address: &str, username: &str, password: &str) -> Result<Self, Failure> {
-        // Shares are chosen later, so a pasted link gives its server only.
-        let address = address.trim().trim_start_matches("smb://");
-        let address = address.split('/').next().unwrap_or_default();
-        if address.is_empty() {
-            return Err(Failure::Address("no server".into()));
-        }
-        // A bare IPv6 address holds colons of its own.
-        let addr = match address.rsplit_once(':') {
-            Some((host, port)) if host.ends_with(']') && port.parse::<u16>().is_ok() => {
-                address.to_owned()
-            }
-            Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
-                address.to_owned()
-            }
-            _ if address.contains(':') && !address.starts_with('[') => format!("[{address}]:445"),
-            _ => format!("{address}:445"),
-        };
+        let (addr, _) = parse_address(address)?;
         let (domain, username) = username.split_once('\\').unwrap_or(("", username));
         Ok(Self {
             runtime: Builder::new_multi_thread()
@@ -297,7 +310,113 @@ impl Session {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::parse_address;
+
+    #[test]
+    fn address_keeps_share_and_folder() {
+        assert_eq!(
+            parse_address("smb://192.168.50.4/share1/sdb").unwrap(),
+            ("192.168.50.4:445".to_owned(), "share1/sdb")
+        );
+        assert_eq!(
+            parse_address("host:1445/share").unwrap(),
+            ("host:1445".to_owned(), "share")
+        );
+        assert_eq!(parse_address("host").unwrap(), ("host:445".to_owned(), ""));
+        assert_eq!(
+            parse_address("SMB://host/share/folder/").unwrap(),
+            ("host:445".to_owned(), "share/folder")
+        );
+    }
+
+    #[test]
+    fn address_rejects_missing_host() {
+        assert!(parse_address("smb:///share").is_err());
+    }
+}
+
 impl Remote for Smb {
+    fn list_for_import(
+        &self,
+        path: &str,
+        remaining: &mut usize,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Listed>, String> {
+        self.runtime.block_on(async {
+            let mut session = self.session.lock().await;
+            let session = self.connected(&mut session).await.map_err(String::from)?;
+            let (share, folder) = split(path);
+            session.enter(share).await.map_err(String::from)?;
+            let (_, tree) = session.share.as_mut().expect("entered above");
+            if !folder.is_empty() {
+                let mut prefix = String::new();
+                for part in folder.split('/') {
+                    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("network_cancelled".into());
+                    }
+                    if !prefix.is_empty() {
+                        prefix.push('/');
+                    }
+                    prefix.push_str(part);
+                    let info = session
+                        .client
+                        .stat(tree, &prefix)
+                        .await
+                        .map_err(failure)
+                        .map_err(String::from)?;
+                    if !info.is_directory
+                        || info
+                            .attributes
+                            .contains(smb2::FileAttributes::REPARSE_POINT)
+                    {
+                        return Err("network_address".into());
+                    }
+                }
+            }
+            let mut reader = session
+                .client
+                .open_directory_reader(tree, folder)
+                .await
+                .map_err(failure)
+                .map_err(String::from)?;
+            let mut children = Vec::new();
+            loop {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("network_cancelled".into());
+                }
+                let Some(batch) = reader
+                    .next_batch()
+                    .await
+                    .map_err(failure)
+                    .map_err(String::from)?
+                else {
+                    break;
+                };
+                *remaining = remaining
+                    .checked_sub(batch.len())
+                    .ok_or("network_storage")?;
+                children.extend(batch.into_iter().filter_map(|entry| {
+                    if matches!(entry.name.as_str(), "." | "..")
+                        || entry
+                            .attributes
+                            .contains(smb2::FileAttributes::REPARSE_POINT)
+                    {
+                        return None;
+                    }
+                    Some(Listed {
+                        version: version(entry.size, entry.modified),
+                        name: entry.name,
+                        directory: entry.is_directory,
+                        unsized_file: false,
+                    })
+                }));
+            }
+            Ok(children)
+        })
+    }
+
     fn list(&self, path: &str) -> Result<Vec<Listed>, Failure> {
         self.runtime.block_on(async {
             let mut session = self.session.lock().await;

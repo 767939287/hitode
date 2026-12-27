@@ -388,6 +388,42 @@ impl Remote for Fake {
     }
 }
 
+#[test]
+fn cancelled_save_import_does_not_create_a_staging_directory() {
+    let home = home("cancelled-save-import");
+    let stage = home.0.join("stage");
+    let remote = Fake(vec![("share/saves/slot.sav", 4)]);
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
+        stage_remote(&remote, "share/saves", &stage, &cancelled),
+        Err("network_cancelled".into())
+    );
+    assert!(!stage.exists());
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
+#[test]
+fn reaping_only_removes_old_unowned_import_stages() {
+    let home = home("reap-save-import");
+    let stale = home.0.join("remote-0000000000000001");
+    let live = home.0.join("remote-0000000000000002");
+    let recent = home.0.join("remote-0000000000000003");
+    let unrelated = home.0.join("local-save");
+    for dir in [&stale, &live, &recent, &unrelated] {
+        fs::create_dir(dir).unwrap();
+    }
+    let old = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    for dir in [&stale, &live, &unrelated] {
+        fs::File::open(dir).unwrap().set_modified(old).unwrap();
+    }
+    LIVE_SAVE_IMPORT_STAGES.lock().unwrap().insert(live.clone());
+    reap_import_stages(&home.0).unwrap();
+    LIVE_SAVE_IMPORT_STAGES.lock().unwrap().remove(&live);
+    assert!(!stale.exists());
+    assert!(live.is_dir() && recent.is_dir() && unrelated.is_dir());
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
 fn home(name: &str) -> Home {
     let root = std::env::temp_dir().join(format!("hitode-network-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -844,6 +880,18 @@ fn an_addition_that_never_reached_the_library_goes_away() {
     settle(&home.0, &[]).unwrap();
     assert!(home.imports().join(&joined).join("a/game.exe").exists());
     fs::remove_dir_all(&home.0).unwrap();
+}
+
+// spec: HOST-NET-6
+#[test]
+fn remote_paths_reject_traversal_and_empty_segments() {
+    assert!(valid_remote_path("saves/game1", false));
+    assert!(valid_remote_path("", true));
+    assert!(!valid_remote_path(".", true));
+    assert!(!valid_remote_path("", false));
+    assert!(!valid_remote_path("saves//game1", false));
+    assert!(!valid_remote_path("saves/../game1", false));
+    assert!(!valid_remote_path("saves\\game1", false));
 }
 
 // spec: HOST-NET-6

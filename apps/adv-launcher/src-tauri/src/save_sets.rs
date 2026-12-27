@@ -2059,15 +2059,33 @@ where
                     group.hint.anchor
                 )
             })?;
-            if let Ok(meta) = fs::symlink_metadata(&dest_host)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-                && meta.len() > MAX_BLOB_BYTES as u64
-            {
-                return Err(format!(
-                    "refusing to overwrite {dest_rel}: existing file exceeds single-blob backup limit ({} bytes)",
-                    meta.len()
-                ));
+            match fs::symlink_metadata(&dest_host) {
+                Ok(meta) if !meta.is_file() => {
+                    return Err(format!(
+                        "refusing to overwrite non-file save target {dest_rel}"
+                    ));
+                }
+                Ok(meta) if meta.len() > MAX_BLOB_BYTES as u64 => {
+                    return Err(format!(
+                        "refusing to overwrite {dest_rel}: existing file exceeds single-blob backup limit ({} bytes)",
+                        meta.len()
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("inspect save target {dest_rel}: {error}")),
+            }
+            for parent in dest_host.ancestors().skip(1) {
+                match fs::metadata(parent) {
+                    Ok(meta) if meta.is_dir() => break,
+                    Ok(_) => {
+                        return Err(format!("non-directory parent for save target {dest_rel}"));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!("inspect parent of save target {dest_rel}: {error}"));
+                    }
+                }
             }
             destinations.push((g_idx, f_idx, dest_host, group.hint.anchor, dest_rel));
         }
@@ -2724,10 +2742,62 @@ pub fn recover_pending_tx_core(
     let mut apply_meta = load_set_meta(roots.data_dir, apply_set_id)
         .ok_or_else(|| format!("recovery save set missing: {apply_set_id}"))?;
 
+    let partial_import_rollback = action == RecoveryAction::Rollback
+        && tx.op == "import"
+        && tx.remove_scope != RemoveScope::All;
+    let partial_target = if partial_import_rollback {
+        Some(
+            target_rev
+                .as_ref()
+                .ok_or_else(|| format!("recovery snapshot missing: {}", tx.target_rev_id))?,
+        )
+    } else {
+        None
+    };
+    let mut overwritten = BTreeSet::new();
+    if let Some(target) = partial_target {
+        for group in &target.groups {
+            for file in &group.files {
+                let rel = group_file_rel(group, file);
+                let path = resolve_host_path(
+                    group.hint.anchor,
+                    &rel,
+                    roots.game_folder,
+                    roots.drive_c,
+                    roots.program_files,
+                )
+                .ok_or_else(|| format!("unsafe recovery path {:?}/{rel}", group.hint.anchor))?;
+                overwritten.insert(path);
+            }
+        }
+    }
     let mut destinations = Vec::new();
     for (g_idx, group) in apply_rev.groups.iter().enumerate() {
         for (f_idx, file) in group.files.iter().enumerate() {
             let dest_rel = group_file_rel(group, file);
+            if let Some(target) = partial_target {
+                let anchor = group.hint.anchor;
+                let removed = tx
+                    .removed
+                    .iter()
+                    .any(|(a, rel)| *a == anchor && rel == &dest_rel)
+                    || (tx.remove_scope == RemoveScope::Overlapping
+                        && target
+                            .groups
+                            .iter()
+                            .any(|g| group_covers(g, anchor, &dest_rel)));
+                let overwritten = resolve_host_path(
+                    anchor,
+                    &dest_rel,
+                    roots.game_folder,
+                    roots.drive_c,
+                    roots.program_files,
+                )
+                .is_some_and(|path| overwritten.contains(&path));
+                if is_unsafe_import_target(anchor, &dest_rel) || !(removed || overwritten) {
+                    continue;
+                }
+            }
             let dest_host = resolve_host_path(
                 group.hint.anchor,
                 &dest_rel,
@@ -2745,10 +2815,35 @@ pub fn recover_pending_tx_core(
     // the same backup files the interrupted transaction did.
     let removals = match action {
         RecoveryAction::Rollback => match &target_rev {
-            Some(target) => {
-                let all = RemoveScope::All;
-                plan_removals(target, &apply_rev, all, &[], roots, &keep_paths)?
+            Some(target) if tx.op == "import" && tx.remove_scope != RemoveScope::All => {
+                // An import only installed these files; unrelated game assets must not block rollback.
+                let installed: Vec<_> = target
+                    .groups
+                    .iter()
+                    .flat_map(|group| {
+                        group
+                            .files
+                            .iter()
+                            .map(|file| (group.hint.anchor, group_file_rel(group, file)))
+                    })
+                    .collect();
+                plan_removals(
+                    target,
+                    &apply_rev,
+                    RemoveScope::Keep,
+                    &installed,
+                    roots,
+                    &keep_paths,
+                )?
             }
+            Some(target) => plan_removals(
+                target,
+                &apply_rev,
+                RemoveScope::All,
+                &[],
+                roots,
+                &keep_paths,
+            )?,
             None => Vec::new(),
         },
         RecoveryAction::Retry => plan_removals(
@@ -2771,7 +2866,7 @@ pub fn recover_pending_tx_core(
         install_staged_file(staged, dest).map_err(|e| format!("recover {rel}: {e}"))?;
     }
 
-    let apply_trees: BTreeMap<String, PortableRegTree> = apply_rev
+    let mut apply_trees: BTreeMap<String, PortableRegTree> = apply_rev
         .registry_groups
         .iter()
         .filter(|g| is_safe_save_registry_key(&g.hint_key))
@@ -2784,8 +2879,13 @@ pub fn recover_pending_tx_core(
             for key in &tx.extra_reg_roots {
                 push_unique_key(&mut managed, key);
             }
-            for key in apply_trees.keys() {
-                push_unique_key(&mut managed, key);
+            if partial_import_rollback {
+                apply_trees
+                    .retain(|key, _| managed.iter().any(|root| root.eq_ignore_ascii_case(key)));
+            } else {
+                for key in apply_trees.keys() {
+                    push_unique_key(&mut managed, key);
+                }
             }
             if !managed.is_empty() {
                 reg_io.restore_trees(&managed, &apply_trees)?;
@@ -3196,11 +3296,28 @@ pub fn export_save_set_core(
     Ok(archive_bytes.len() as u64)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmedImport {
+    set_id: String,
+    destinations: BTreeMap<String, (Anchor, String)>,
+}
+
 pub fn execute_import_core(
     game: &LibraryGame,
     req: &ExecuteImportRequest,
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
+) -> Result<ImportResult, String> {
+    execute_confirmed_import(game, req, roots, reg_io, None)
+}
+
+fn execute_confirmed_import(
+    game: &LibraryGame,
+    req: &ExecuteImportRequest,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    confirmed: Option<&ConfirmedImport>,
 ) -> Result<ImportResult, String> {
     if load_pending_tx(roots.data_dir, &game.id).is_some() {
         return Err("cannot import while a previous save transaction needs recovery".into());
@@ -3287,6 +3404,66 @@ pub fn execute_import_core(
 
     // Build target revision in CAS from selected import entries, strictly
     // rejecting executables and system paths even if explicitly selected.
+    let selected_entries: Vec<_> = plan
+        .entries
+        .iter()
+        .filter(|entry| {
+            selected_file_set
+                .as_ref()
+                .map_or(entry.selected, |set| set.contains(&entry.source_rel))
+        })
+        .collect();
+    if let Some(confirmed) = confirmed {
+        let actual: BTreeMap<_, _> = selected_entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.source_rel.clone(),
+                    (entry.dest_anchor, entry.dest_path.clone()),
+                )
+            })
+            .collect();
+        if confirmed.set_id != base_set_id
+            || confirmed.set_id != index.active_set_id
+            || confirmed.destinations != actual
+        {
+            return Err("save import targets changed; preview the import again".into());
+        }
+    }
+
+    let mut destinations = BTreeSet::new();
+    for entry in &selected_entries {
+        let path = resolve_host_path(
+            entry.dest_anchor,
+            &entry.dest_path,
+            roots.game_folder,
+            roots.drive_c,
+            roots.program_files,
+        )
+        .ok_or_else(|| format!("unsafe save destination: {}", entry.dest_path))?;
+        let key: Vec<_> = path
+            .components()
+            .map(|part| {
+                normalize_nfc(
+                    part.as_os_str()
+                        .to_string_lossy()
+                        .trim()
+                        .trim_end_matches('.'),
+                )
+                .to_lowercase()
+            })
+            .collect();
+        if !destinations.insert(key) {
+            return Err(format!("duplicate save destination: {}", entry.dest_path));
+        }
+    }
+    if destinations
+        .iter()
+        .any(|key| (1..key.len()).any(|n| destinations.contains(&key[..n])))
+    {
+        return Err("save destinations overlap as file and directory".into());
+    }
+
     let cas = CasStore::new(roots.data_dir);
     let mut grouped_files: BTreeMap<(Anchor, String, LocationKind), Vec<SnapshotFile>> =
         BTreeMap::new();
@@ -3294,14 +3471,7 @@ pub fn execute_import_core(
     let mut total_bytes = 0u64;
     let now = library::now();
 
-    for entry in &plan.entries {
-        let chosen = match &selected_file_set {
-            Some(explicit) => explicit.contains(&entry.source_rel),
-            None => entry.selected,
-        };
-        if !chosen {
-            continue;
-        }
+    for entry in selected_entries {
         if is_unsafe_import_target(entry.dest_anchor, &entry.dest_path) {
             return Err(format!(
                 "refusing to import blocked or unsafe file target {:?}/{}",
@@ -5532,6 +5702,7 @@ pub async fn save_import_execute(
     app: AppHandle,
     game_id: String,
     request: ExecuteImportRequest,
+    confirmed: Option<ConfirmedImport>,
 ) -> Reply<ImportResult> {
     let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -5542,7 +5713,18 @@ pub async fn save_import_execute(
         let _guard = saves::lock_profiles();
         let roots = build_roots(&data_dir, &drive_c, &game);
         with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-            execute_import_core(&game, &request, &roots, reg_io)
+            let had_pending = load_pending_tx(roots.data_dir, &game.id).is_some();
+            let result =
+                execute_confirmed_import(&game, &request, &roots, reg_io, confirmed.as_ref());
+            if let Err(error) = &result
+                && !had_pending
+                && load_pending_tx(roots.data_dir, &game.id).is_some()
+                && let Err(rollback) =
+                    recover_pending_tx_core(&game.id, RecoveryAction::Rollback, &roots, reg_io)
+            {
+                return Err(format!("{error}; save rollback failed: {rollback}"));
+            }
+            result
         })
     })
     .await
@@ -7145,6 +7327,36 @@ mod tests {
 
     // spec: HOST-SAVE-7
     #[test]
+    fn merge_rejects_directory_at_file_target_before_overwriting_any_save() {
+        let root = unique_dir("merge-directory-target");
+        let data = root.join("data");
+        let game_dir = root.join("game");
+        let drive_c = root.join("drive_c");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&drive_c).unwrap();
+        fs::create_dir_all(game_dir.join("savedata/z.sav")).unwrap();
+        fs::write(game_dir.join("savedata/a.sav"), b"ORIGINAL").unwrap();
+        let game = make_game("g1", game_dir.clone(), "game.exe", 932);
+        let roots = build_roots(&data, &drive_c, &game);
+        let zip = root.join("pack.zip");
+        zip_file(&zip, &[("a.sav", b"NEW"), ("z.sav", b"NEW")]);
+        let mut request = import_request(zip, ImportMode::Merge, None, false);
+        request.override_anchor = Some(Anchor::GameDir);
+        request.override_path = Some("savedata".into());
+        request.override_kind = Some(LocationKind::Directory);
+        let error = execute_import_core(&game, &request, &roots, &NoopRegistryIo).unwrap_err();
+        assert!(error.contains("non-file save target"), "{error}");
+        assert_eq!(
+            fs::read(game_dir.join("savedata/a.sav")).unwrap(),
+            b"ORIGINAL"
+        );
+        assert!(game_dir.join("savedata/z.sav").is_dir());
+        assert!(load_pending_tx(&data, "g1").is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
     fn merge_import_into_inactive_set_keeps_the_rest_of_its_content() {
         let root = unique_dir("merge-inactive");
         let data = root.join("data");
@@ -7602,6 +7814,12 @@ mod tests {
         fs::create_dir_all(game_dir.join("savedata")).unwrap();
         fs::create_dir_all(&drive_c).unwrap();
         fs::write(game_dir.join("savedata/keep.sav"), b"KEEP").unwrap();
+        fs::write(game_dir.join("savedata/other.sav"), b"OLD").unwrap();
+        let case_variant = game_dir.join("savedata/KEEP.sav");
+        let case_sensitive = !case_variant.exists();
+        if case_sensitive {
+            fs::write(&case_variant, b"OLD CASE VARIANT").unwrap();
+        }
         let game = make_game("g1", game_dir.clone(), "game.exe", 932);
         let roots = build_roots(&data, &drive_c, &game);
         update_set_profile(&data, "g1", None, None, Some(&roots), |p| {
@@ -7664,8 +7882,48 @@ mod tests {
         )
         .unwrap();
 
+        let mut tx = load_pending_tx(&data, "g1").unwrap();
         recover_pending_tx_core("g1", RecoveryAction::Retry, &roots, &NoopRegistryIo).unwrap();
         assert_eq!(fs::read(game_dir.join("savedata/new.sav")).unwrap(), b"NEW");
+        assert_eq!(
+            fs::read(game_dir.join("savedata/keep.sav")).unwrap(),
+            b"KEEP"
+        );
+        let mut interrupted = import_rev;
+        let (sha, _) = cas.put_blob("keep.sav", b"PARTIAL").unwrap();
+        interrupted.groups[0].files.push(SnapshotFile {
+            rel: "keep.sav".into(),
+            sha256: sha,
+            size: 7,
+            mtime_ms: 1,
+        });
+        interrupted.rev_id = "rev_interrupted_import".into();
+        interrupted.total_bytes += 7;
+        interrupted.content_digest =
+            compute_content_digest(&interrupted.groups, &interrupted.registry_groups);
+        save_revision(&data, &interrupted).unwrap();
+        tx.target_rev_id = interrupted.rev_id;
+        fs::write(game_dir.join("savedata/plugin.exe"), b"ASSET").unwrap();
+        fs::write(game_dir.join("savedata/keep.sav"), b"PARTIAL").unwrap();
+        fs::write(game_dir.join("savedata/other.sav"), b"UPDATED").unwrap();
+        if case_sensitive {
+            fs::write(&case_variant, b"UPDATED CASE VARIANT").unwrap();
+        }
+        save_pending_tx(&data, &tx).unwrap();
+        recover_pending_tx_core("g1", RecoveryAction::Rollback, &roots, &NoopRegistryIo).unwrap();
+        if case_sensitive {
+            assert_eq!(fs::read(&case_variant).unwrap(), b"UPDATED CASE VARIANT");
+        }
+        assert_eq!(
+            fs::read(game_dir.join("savedata/other.sav")).unwrap(),
+            b"UPDATED"
+        );
+        assert!(!game_dir.join("savedata/new.sav").exists());
+        assert_eq!(
+            fs::read(game_dir.join("savedata/plugin.exe")).unwrap(),
+            b"ASSET"
+        );
+        assert!(load_pending_tx(&data, "g1").is_none());
         assert_eq!(
             fs::read(game_dir.join("savedata/keep.sav")).unwrap(),
             b"KEEP"

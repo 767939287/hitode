@@ -12,7 +12,7 @@ use crate::game_storage::Activity;
 use crate::library::LibraryGame;
 use adv_shell::network::{Entry, Source, Store, Trouble, Version};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -31,7 +31,11 @@ const MIN_LIMIT: u64 = 128 * 1024 * 1024;
 const PATIENCE: Duration = Duration::from_secs(3);
 /// More than any game holds; a listing beyond it is a wrong folder.
 const MAX_ENTRIES: usize = 200_000;
+const MAX_IMPORT_ENTRIES: usize = 4096;
 const MAX_DEPTH: usize = 32;
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STAGE_BYTES: u64 = 256 * 1024 * 1024;
+const STAGE_CHUNK: usize = 1024 * 1024;
 /// What servers and desktops keep beside the files.
 const LITTER: [&str; 6] = [
     "@eaDir",
@@ -104,6 +108,21 @@ impl From<Failure> for String {
 /// A server. Paths are relative to its root, with `/` separators.
 pub trait Remote: Send + Sync {
     fn list(&self, path: &str) -> Result<Vec<Listed>, Failure>;
+    fn list_for_import(
+        &self,
+        path: &str,
+        remaining: &mut usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Listed>, String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("network_cancelled".into());
+        }
+        let entries = self.list(path).map_err(String::from)?;
+        *remaining = remaining
+            .checked_sub(entries.len())
+            .ok_or("network_storage")?;
+        Ok(entries)
+    }
     /// Fills `bytes`, which is not empty, from a file of exactly `version`.
     fn read(
         &self,
@@ -156,6 +175,121 @@ fn join(folder: &str, name: &str) -> String {
         ("", path) | (path, "") => path.into(),
         _ => format!("{folder}/{name}"),
     }
+}
+
+fn valid_remote_path(path: &str, allow_root: bool) -> bool {
+    if allow_root && path.is_empty() {
+        return true;
+    }
+    !path.is_empty()
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.contains('\\')
+                && !part.contains('\0')
+        })
+}
+
+fn stage_remote(
+    remote: &dyn Remote,
+    remote_path: &str,
+    stage: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    if !valid_remote_path(remote_path, false) {
+        return Err("network_address".into());
+    }
+    let mut folders = vec![(String::new(), stage.to_path_buf(), 0_usize)];
+    let mut total = 0_u64;
+    let mut remaining = MAX_IMPORT_ENTRIES;
+    let mut names = BTreeSet::new();
+    while let Some((relative, local, depth)) = folders.pop() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("network_cancelled".into());
+        }
+        if depth > MAX_DEPTH {
+            return Err("network_address".into());
+        }
+        if local.exists() {
+            if !local
+                .symlink_metadata()
+                .map_err(|e| e.to_string())?
+                .is_dir()
+            {
+                return Err("network_address".into());
+            }
+        } else {
+            fs::create_dir(&local).map_err(|e| e.to_string())?;
+        }
+        for child in
+            remote.list_for_import(&join(remote_path, &relative), &mut remaining, cancelled)?
+        {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("network_cancelled".into());
+            }
+            if litter(&child.name) {
+                continue;
+            }
+            if child.name.is_empty()
+                || child.name == "."
+                || child.name == ".."
+                || child.name.contains('/')
+                || child.name.contains('\\')
+                || child.name.contains(':')
+                || child.name.contains('\0')
+            {
+                return Err("network_address".into());
+            }
+            let child_rel = join(&relative, &child.name);
+            let key = child_rel
+                .split('/')
+                .map(|part| {
+                    crate::saves::normalize_nfc(part.trim().trim_end_matches('.')).to_lowercase()
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if child.unsized_file || !names.insert(key) {
+                return Err("network_address".into());
+            }
+            let child_local = local.join(&child.name);
+            if child.directory {
+                folders.push((child_rel, child_local, depth + 1));
+                continue;
+            }
+            let size = child.version.size;
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| "network_storage".to_owned())?;
+            if size > MAX_FILE_BYTES || total > MAX_STAGE_BYTES {
+                return Err("network_storage".into());
+            }
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&child_local)
+                .map_err(|e| e.to_string())?;
+            let mut offset = 0_u64;
+            let mut buffer = vec![0_u8; STAGE_CHUNK];
+            while offset < size {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("network_cancelled".into());
+                }
+                let len = (size - offset).min(buffer.len() as u64) as usize;
+                remote
+                    .read(
+                        &join(remote_path, &child_rel),
+                        &child.version,
+                        offset,
+                        &mut buffer[..len],
+                    )
+                    .map_err(String::from)?;
+                io::Write::write_all(&mut output, &buffer[..len]).map_err(|e| e.to_string())?;
+                offset += len as u64;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A game folder on a server. It connects at the first read, so looking at a
@@ -389,13 +523,20 @@ impl Home {
     fn save_origin(&self, id: &str, origin: &Origin) -> io::Result<()> {
         crate::credentials::write_private_json(&self.dir().join(id).join("origin.json"), origin)
     }
-    fn connect(&self, server: &str) -> Reply<Arc<dyn Remote>> {
-        let config = self.config().map_err(|e| e.to_string())?;
-        let server = config
+    fn server(&self, id: &str) -> Reply<Server> {
+        self.config()
+            .map_err(|e| e.to_string())?
             .servers
-            .iter()
-            .find(|known| known.id == server)
-            .ok_or("network_no_server")?;
+            .into_iter()
+            .find(|known| known.id == id)
+            .ok_or_else(|| "network_no_server".into())
+    }
+
+    fn connect(&self, server: &str) -> Reply<Arc<dyn Remote>> {
+        self.connect_server(&self.server(server)?)
+    }
+
+    fn connect_server(&self, server: &Server) -> Reply<Arc<dyn Remote>> {
         let password = self.password(server).map_err(|e| e.to_string())?;
         Ok(server.connect(password.as_deref().map_or("", |p| p.as_str()))?)
     }
@@ -870,9 +1011,13 @@ pub async fn network_save_server(
             Some(password) => Some(password.clone()),
             None => home.password(&server).map_err(|e| e.to_string())?,
         };
+        let path = match server.kind {
+            Kind::Smb => smb::parse_address(&server.address)?.1,
+            Kind::WebDav => "",
+        };
         server
             .connect(stored.as_deref().map_or("", |p| p.as_str()))?
-            .list("")?;
+            .list(path)?;
         let _settings = network().settings();
         save_server(&home, server, password).map_err(|e| e.to_string())
     })
@@ -910,14 +1055,40 @@ pub struct Child {
 }
 
 #[tauri::command]
-pub async fn network_browse(app: AppHandle, server: String, path: String) -> Reply<Vec<Child>> {
+pub async fn network_browse(
+    app: AppHandle,
+    server: String,
+    path: String,
+    for_import: Option<bool>,
+) -> Reply<Vec<Child>> {
+    if !valid_remote_path(&path, true) {
+        return Err("network_address".into());
+    }
     let home = Home::of(&app)?;
     blocking(move || {
-        let mut children: Vec<_> = home
-            .connect(&server)?
-            .list(&path)?
+        let server = home.server(&server)?;
+        let for_import = for_import.unwrap_or(false);
+        if for_import && server.kind != Kind::Smb {
+            return Err("network_address".into());
+        }
+        let remote = home.connect_server(&server)?;
+        let listed = if for_import && !path.is_empty() {
+            let mut remaining = MAX_IMPORT_ENTRIES;
+            remote.list_for_import(&path, &mut remaining, &AtomicBool::new(false))?
+        } else {
+            remote.list(&path)?
+        };
+        let mut children: Vec<_> = listed
             .into_iter()
-            .filter(|child| !litter(&child.name))
+            .filter(|child| {
+                !litter(&child.name)
+                    && !child.name.is_empty()
+                    && child.name != "."
+                    && child.name != ".."
+                    && !child.name.contains('/')
+                    && !child.name.contains('\\')
+                    && !child.name.contains('\0')
+            })
             .map(|child| Child {
                 name: child.name,
                 directory: child.directory,
@@ -928,6 +1099,154 @@ pub async fn network_browse(app: AppHandle, server: String, path: String) -> Rep
         Ok(children)
     })
     .await
+}
+
+static SAVE_IMPORT_DOWNLOAD: Mutex<Option<(String, Arc<AtomicBool>)>> = Mutex::new(None);
+
+static LIVE_SAVE_IMPORT_STAGES: LazyLock<Mutex<BTreeSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+fn is_import_stage(name: &str) -> bool {
+    name.strip_prefix("remote-")
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn reap_import_stages(root: &Path) -> io::Result<()> {
+    let live = LIVE_SAVE_IMPORT_STAGES.lock().unwrap();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(is_import_stage)
+            || !entry.file_type()?.is_dir()
+            || live.contains(&entry.path())
+        {
+            continue;
+        }
+        let stale = entry
+            .metadata()?
+            .modified()?
+            .elapsed()
+            .is_ok_and(|age| age >= Duration::from_secs(24 * 60 * 60));
+        if stale && let Err(error) = fs::remove_dir_all(entry.path()) {
+            log::warn!("could not reclaim SMB import staging: {error}");
+        }
+    }
+    Ok(())
+}
+
+struct SaveImportDownload;
+
+impl Drop for SaveImportDownload {
+    fn drop(&mut self) {
+        *SAVE_IMPORT_DOWNLOAD.lock().unwrap() = None;
+    }
+}
+
+#[tauri::command]
+pub fn network_cancel_import_stage(task: String) {
+    if let Some((active, flag)) = SAVE_IMPORT_DOWNLOAD.lock().unwrap().as_ref()
+        && *active == task
+    {
+        flag.store(true, Ordering::Release);
+    }
+}
+
+/// Downloads a user-selected remote folder into app-owned staging for the save importer.
+#[tauri::command]
+pub async fn network_stage_for_import(
+    app: AppHandle,
+    server: String,
+    path: String,
+    task: String,
+) -> Reply<PathBuf> {
+    let home = Home::of(&app)?;
+    let stage_root = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("smb-save-imports");
+    let stage = stage_root.join(format!("remote-{}", new_id().map_err(|e| e.to_string())?));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let download = {
+        let mut current = SAVE_IMPORT_DOWNLOAD.lock().unwrap();
+        if current.is_some() {
+            return Err("network_busy".into());
+        }
+        *current = Some((task, Arc::clone(&cancelled)));
+        SaveImportDownload
+    };
+    blocking(move || {
+        let _download = download;
+        let server = home.server(&server)?;
+        if server.kind != Kind::Smb || !valid_remote_path(&path, false) {
+            return Err("network_address".into());
+        }
+        fs::create_dir_all(&stage_root).map_err(|e| e.to_string())?;
+        if !stage_root
+            .symlink_metadata()
+            .map_err(|e| e.to_string())?
+            .is_dir()
+        {
+            return Err("network_address".into());
+        }
+        let root = stage_root.canonicalize().map_err(|e| e.to_string())?;
+        if let Err(error) = reap_import_stages(&root) {
+            log::warn!("could not inspect SMB import staging: {error}");
+        }
+        let stage = root.join(stage.file_name().expect("generated staging name"));
+        fs::create_dir(&stage).map_err(|e| e.to_string())?;
+        let result = (|| {
+            let remote = home.connect_server(&server)?;
+            stage_remote(remote.as_ref(), &path, &stage, &cancelled)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err("network_cancelled".into());
+            }
+            Ok(stage.clone())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&stage);
+        } else {
+            LIVE_SAVE_IMPORT_STAGES.lock().unwrap().insert(stage);
+        }
+        result
+    })
+    .await
+}
+
+/// Removes only a staging directory previously returned by `network_stage_for_import`.
+#[tauri::command]
+pub async fn network_release_import_stage(app: AppHandle, path: PathBuf) -> Reply<()> {
+    let root = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("smb-save-imports");
+    let target = match path.canonicalize() {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("network_address".into()),
+    };
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|_| "network_address".to_owned())?;
+    if target.parent() != Some(canonical_root.as_path())
+        || !target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_import_stage)
+    {
+        return Err("network_address".into());
+    }
+    let mut live = LIVE_SAVE_IMPORT_STAGES.lock().unwrap();
+    if !live.contains(&target) {
+        return Err("network_address".into());
+    }
+    match fs::remove_dir_all(&target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    live.remove(&target);
+    Ok(())
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -1081,6 +1400,7 @@ pub struct NetworkGame {
     /// The managed copy's id.
     id: String,
     server: Option<String>,
+    server_id: Option<String>,
     path: String,
     cached: u64,
     total: u64,
@@ -1118,6 +1438,7 @@ pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
                     .iter()
                     .find(|server| server.id == origin.server)
                     .map(|server| server.name.clone()),
+                server_id: Some(origin.server),
                 path: origin.path,
                 cached: status.cached,
                 total: status.total,
