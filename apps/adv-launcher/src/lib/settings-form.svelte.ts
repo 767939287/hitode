@@ -108,6 +108,8 @@ export class GameForm {
   readonly global = $derived<GameValues>({
     scale: prefs.scale,
     filter: prefs.filter,
+    dedither: prefs.dedither,
+    displayProfile: prefs.displayProfile,
     ff: prefs.fastForward,
     ...GAME_DEFAULTS,
   });
@@ -249,7 +251,7 @@ export class GameForm {
 
   overridden(key: OverrideKey): boolean {
     if (key === "filter") return filterOverride(this.game.id) !== undefined;
-    if (key === "scale") return this.setup.overrides.scale !== undefined;
+    if (key === "scale" || key === "dedither" || key === "displayProfile") return this.setup.overrides[key] !== undefined;
     return this.value(key) !== this.global[key];
   }
 
@@ -258,7 +260,7 @@ export class GameForm {
       setGameFilter(this.game.id, v as Filter);
       return;
     }
-    if (key !== "scale" && v === this.global[key]) delete this.setup.overrides[key];
+    if (key !== "scale" && key !== "dedither" && key !== "displayProfile" && v === this.global[key]) delete this.setup.overrides[key];
     else this.setup.overrides[key] = v;
   }
 
@@ -273,7 +275,7 @@ export class GameForm {
       delete this.setup.overrides.scale;
       return;
     }
-    this.pick(key, this.global[key]);
+    delete this.setup.overrides[key];
   }
 
   resetAll(): void {

@@ -38,6 +38,7 @@ pub enum Base {
         image: Image,
         canvas: (u32, u32),
         rotation: Rotation,
+        target: Option<Target>,
     },
 }
 impl Base {
@@ -49,6 +50,7 @@ impl Base {
                 image,
                 canvas,
                 rotation,
+                ..
             } => output::Source::Retained {
                 view: image.view(),
                 canvas: *canvas,
@@ -163,6 +165,7 @@ struct Pending {
     video: Vec<Video>,
     /// A resample of the last output, not a new damage baseline.
     retained: bool,
+    original: Option<RetainedSource>,
     /// The last submission that reads the frame's base, or `Token(0)`.
     read: Token,
 }
@@ -179,6 +182,8 @@ struct Pipelines {
     ingest: RenderPipeline,
     output: RenderPipeline,
     software: RenderPipeline,
+    dedither: Option<RenderPipeline>,
+    profile: Option<RenderPipeline>,
     video: RenderPipeline,
     software_video: RenderPipeline,
     sampler: Sampler,
@@ -203,6 +208,7 @@ impl Upscaled {
         let upscaled = Self {
             choice,
             upscaling,
+            dedithered_from: None,
             pipelines: Pipelines::new(device, upscale::INPUT, cache)?,
         };
         Ok((upscaled, check))
@@ -254,6 +260,8 @@ impl Pipelines {
             ingest,
             output,
             software,
+            dedither: None,
+            profile: None,
             video,
             sampler,
         })
@@ -288,12 +296,16 @@ type UpscaleSpawner = Box<
 struct Upscaled {
     choice: Upscaler,
     upscaling: upscale::Upscaling,
+    /// Original canvas backing the latest de-dithered model input.
+    dedithered_from: Option<u64>,
     /// Composition into the model's half-precision input.
     pipelines: Pipelines,
 }
+#[derive(Clone)]
 struct RetainedSource {
     image: Image,
     canvas: (u32, u32),
+    target: Option<Target>,
 }
 /// Timestamped passes per frame: every stage (including TBDR clusters), plus
 /// the upscaler's compute.
@@ -354,9 +366,8 @@ pub struct Display {
     timing_enabled: bool,
     timings: VecDeque<Timing>,
     readbacks: Vec<adv_gpu::Buffer>,
-    /// Unrotated canvas-resolution snapshot captured on the first retained
-    /// redraw after a real guest frame, so repeated resizes or setting changes
-    /// on a static frame never compound resampling or double-upscale.
+    /// Unfiltered canvas for redraws and capture. Effects retain their input;
+    /// other paths snapshot on the first static redraw.
     retained: Option<RetainedSource>,
     invalid: bool,
 }
@@ -605,6 +616,8 @@ impl Display {
             || self.settings.rotation != settings.rotation
             || self.settings.placement != settings.placement
             || self.settings.upscaler != settings.upscaler
+            || self.settings.profile != settings.profile
+            || self.settings.dedither != settings.dedither
             || self.settings.background != settings.background;
         if let Some(c) = &mut self.compositor
             && self.settings.scale != settings.scale
@@ -612,14 +625,15 @@ impl Display {
             c.set_scale(settings.scale);
         }
         self.settings = settings;
-        if self.settings.upscaler == Upscaler::Off {
-            self.cancel_upscaler();
-        }
         if redraw {
             self.pools.invalidate();
             self.invalid = true;
         }
-        if redraw && let Some(frame) = self.redraw_frame() {
+        let frame = if redraw { self.redraw_frame() } else { None };
+        if self.settings.upscaler == Upscaler::Off {
+            self.cancel_upscaler();
+        }
+        if let Some(frame) = frame {
             self.present(queue, frame).map_err(|e| e.error)?;
         }
         Ok(())
@@ -630,14 +644,19 @@ impl Display {
             frame.info.damage = Region::whole(frame.info.canvas);
             return Some(frame);
         }
-        let (record, image, video) = if let Some(held) = &self.held {
+        let (record, image, video, original) = if let Some(held) = &self.held {
             let base = held.images.iter().find(|i| i.layer == LayerId::Base);
-            (&held.record, base.map(|i| &i.image), &held.video)
+            (
+                &held.record,
+                base.map(|i| &i.image),
+                &held.video,
+                &held.original,
+            )
         } else {
-            (self.recorder.latest()?, None, &self.video)
+            (self.recorder.latest()?, None, &self.video, &self.retained)
         };
         let canvas = record.frame.canvas;
-        let (source_image, source_rotation) = if let Some(retained) = &self.retained {
+        let (source_image, source_rotation) = if let Some(retained) = original {
             (retained.image.clone(), Rotation::None)
         } else if record
             .plan
@@ -665,6 +684,7 @@ impl Display {
                 image: source_image,
                 canvas,
                 rotation: source_rotation,
+                target: original.as_ref().and_then(|r| r.target),
             },
             video: video.iter().map(Video::retained).collect(),
             windows: self.windows.current.clone(),
@@ -1020,6 +1040,7 @@ impl Display {
         self.unlatched.push_back(serial);
         self.attached_refresh = self.refresh.unwrap_or(0);
         self.invalid = pending.retained;
+        self.retained = pending.original;
         self.recorder
             .record(recorder::Event::Present(Box::new(pending.record)));
         Ok(())
@@ -1519,21 +1540,42 @@ impl Display {
     /// A window without a size plans at the last presented view.
     fn plan(
         &mut self,
-        info: &FrameInfo,
+        frame: &Frame,
         reading: Option<&PresentImage>,
     ) -> Result<(Settings, Plan), Error> {
         // Poll freshly released compositor surfaces (e.g. Apple `IOSurface::is_in_use`)
         // right before marking occupied slots so bursts reuse warm buffers promptly.
         self.drain_compositor()?;
+        let info = &frame.info;
         let leased = self.screen.iter().map(|(_, a)| &a.image).chain(reading);
-        self.pools.occupy(leased.filter_map(|i| {
-            let size = i.image().desc().size;
-            Some(Target {
-                pool: *self.pool_ids.get(&i.pool().id())?,
-                buffer: i.index(),
-                size: (size.width, size.height),
-            })
-        }));
+        // A redraw may sample a held frame while a different original is
+        // still needed for captures of the last attached frame.
+        let sampled = match &frame.base {
+            Base::Retained { target, .. } => *target,
+            _ => None,
+        };
+        let shown = self
+            .retained
+            .as_ref()
+            .and_then(|r| r.target)
+            .filter(|_| !self.attachable());
+        self.pools.occupy(
+            leased
+                .filter_map(|i| {
+                    let size = i.image().desc().size;
+                    Some(Target {
+                        pool: *self.pool_ids.get(&i.pool().id())?,
+                        buffer: i.index(),
+                        size: (size.width, size.height),
+                    })
+                })
+                .chain(
+                    sampled
+                        .into_iter()
+                        .chain(shown)
+                        .filter(|t| t.pool != UPSCALE),
+                ),
+        );
         let mut settings = self.settings.clone();
         settings.upscaler = self.upscaler(settings.upscaler, info.canvas);
         if settings.view.0 == 0 || settings.view.1 == 0 {
@@ -1639,6 +1681,18 @@ impl Display {
         self.spans.clear();
         let started = Instant::now();
         let retained = matches!(frame.base, Base::Retained { .. });
+        if let Base::Retained { image, .. } = &frame.base
+            && let Some(model) = &self.upscaled
+        {
+            let original = if self.settings.dedither {
+                model.dedithered_from
+            } else {
+                Some(model.upscaling.newest_input().id())
+            };
+            if original == Some(image.id()) {
+                frame.info.base = BaseKind::UpscaleInput;
+            }
+        }
         self.windows.changes(&mut frame.info, &frame.windows);
         let previous_software_upscale = self.recorder.latest().is_some_and(|r| {
             r.plan
@@ -1647,7 +1701,7 @@ impl Display {
                 .any(|s| matches!(s, Stage::Upscale { video: false, .. }))
         }) && self.pools.target_age(UPSCALE, frame.info.canvas)
             == Some(1);
-        let (settings, planned) = self.plan(&frame.info, reading)?;
+        let (settings, planned) = self.plan(&frame, reading)?;
         let mut targets = self.targets(queue, &planned)?;
         let retired = self.update_leases(&mut frame.video);
         for stage in &planned.stages {
@@ -1682,9 +1736,17 @@ impl Display {
             .then(|| queue.encoder("display frame"));
         let mut timed = vec![];
         let mut reads_base = false;
-        let mut new_retained = None;
-        if retained
-            && self.retained.is_none()
+        let mut new_retained = match (&frame.base, &self.retained) {
+            (Base::Retained { image, .. }, Some(snapshot))
+                if snapshot.target.is_none_or(|t| t.pool == UPSCALE)
+                    && image.id() == snapshot.image.id() =>
+            {
+                Some(snapshot.clone())
+            }
+            _ => None,
+        };
+        if planned.original.is_none()
+            && new_retained.is_none()
             && let Base::Retained { canvas, .. } = &frame.base
         {
             let snapshot = self.device.create_image(&adv_gpu::resource::ImageDesc {
@@ -1753,6 +1815,7 @@ impl Display {
             new_retained = Some(RetainedSource {
                 image: snapshot,
                 canvas: *canvas,
+                target: None,
             });
         }
         for (index, stage) in planned.stages.iter().enumerate() {
@@ -1779,7 +1842,14 @@ impl Display {
                     }
             );
             let software = matches!(frame.info.base, BaseKind::Software { .. })
-                && matches!(stage, Stage::Upscale { video: false, .. })
+                && matches!(
+                    stage,
+                    Stage::Upscale {
+                        video: false,
+                        dedither: None,
+                        ..
+                    }
+                )
                 && previous_software_upscale;
             let damage = software.then(|| {
                 frame
@@ -1801,7 +1871,16 @@ impl Display {
             let covered;
             let destination = match stage {
                 Stage::Upscale { .. } => {
-                    let upscaling = &self.upscaled.as_ref().unwrap().upscaling;
+                    // A held frame can be redrawn before it attaches. The
+                    // other input may still back captures of the shown frame.
+                    let upscaling = &mut self.upscaled.as_mut().unwrap().upscaling;
+                    if self
+                        .retained
+                        .as_ref()
+                        .is_some_and(|r| r.image.id() == upscaling.input().id())
+                    {
+                        upscaling.replace_input(&self.device)?;
+                    }
                     let size = upscaling.size();
                     covered = Tiles {
                         size: tiles.size,
@@ -1823,6 +1902,7 @@ impl Display {
             };
             let size = destination.desc().size;
             let queries_active = self.ensure_queries()?.is_some();
+            let format = destination.desc().format;
             #[cfg(not(target_vendor = "apple"))]
             let clusters = ingest::coverage_clusters(drawn, 4);
             #[cfg(target_vendor = "apple")]
@@ -1860,6 +1940,9 @@ impl Display {
                         label: "display target",
                     });
                 match stage {
+                    Stage::Ingest { .. } if !matches!(frame.base, Base::Software { .. }) => {
+                        self.compose(&mut pass, &destination, &frame.base, &[], pass_tiles)?;
+                    }
                     Stage::Ingest { .. } => {
                         let output::Source::Software(source) = frame.base.source() else {
                             unreachable!()
@@ -1874,8 +1957,44 @@ impl Display {
                             self.spans.push(data);
                         }
                     }
+                    Stage::Dedither { from, .. }
+                    | Stage::Upscale {
+                        dedither: Some(from),
+                        ..
+                    } => {
+                        let raw = targets[from.0 as usize].as_ref().unwrap().image();
+                        let pipelines = if into == UPSCALE {
+                            &mut self.upscaled.as_mut().unwrap().pipelines
+                        } else {
+                            &mut self.pipelines
+                        };
+                        let pipeline = output::Fragment::Dedither.cached(
+                            &mut pipelines.dedither,
+                            &self.device,
+                            format,
+                            self.pipeline_cache.as_deref(),
+                        )?;
+                        self.spans.extend(output::encode(
+                            &mut pass,
+                            output::Source::Image(raw.view()),
+                            size,
+                            Transform {
+                                rotation: Rotation::None,
+                                dst: Rect {
+                                    x: 0,
+                                    y: 0,
+                                    w: size.width,
+                                    h: size.height,
+                                },
+                            },
+                            Scale::Integer { x: 1, y: 1 },
+                            pass_tiles,
+                            (pipeline, &mut self.ring),
+                        )?);
+                    }
                     Stage::Output {
                         from,
+                        profile,
                         transform,
                         scale,
                         ..
@@ -1890,10 +2009,25 @@ impl Display {
                             ),
                             _ => unreachable!(),
                         };
-                        let pipeline = if matches!(source, output::Source::Software(_)) {
-                            &self.pipelines.software
-                        } else {
-                            &self.pipelines.output
+                        let (source, pipeline) = match source {
+                            output::Source::Image(view) if *profile != DisplayProfile::Original => {
+                                (
+                                    output::Source::Profile {
+                                        view,
+                                        sampler: &self.pipelines.sampler,
+                                        canvas: frame.info.canvas,
+                                        profile: *profile,
+                                    },
+                                    output::Fragment::Profile.cached(
+                                        &mut self.pipelines.profile,
+                                        &self.device,
+                                        format,
+                                        self.pipeline_cache.as_deref(),
+                                    )?,
+                                )
+                            }
+                            output::Source::Software(_) => (source, &self.pipelines.software),
+                            _ => (source, &self.pipelines.output),
                         };
                         self.spans.extend(output::encode(
                             &mut pass,
@@ -2057,10 +2191,24 @@ impl Display {
             }
         }
         images.extend(window_images);
-        if !retained {
-            self.retained = None;
-        } else if let Some(snapshot) = new_retained {
-            self.retained = Some(snapshot);
+        if let Some(target) = planned.original {
+            let image = if target.pool == UPSCALE {
+                self.upscaled.as_ref().unwrap().upscaling.newest_input()
+            } else {
+                targets[target.pool.0 as usize].as_ref().unwrap().image()
+            };
+            new_retained = Some(RetainedSource {
+                image: image.clone(),
+                canvas: frame.info.canvas,
+                target: Some(target),
+            });
+        }
+        if let Some(model) = &mut self.upscaled {
+            model.dedithered_from = if statistics.kind == PlanKind::Upscaled && settings.dedither {
+                new_retained.as_ref().map(|r| r.image.id())
+            } else {
+                None
+            };
         }
         Ok(Pending {
             record: PresentRecord {
@@ -2079,6 +2227,7 @@ impl Display {
             images,
             video: frame.video,
             retained,
+            original: new_retained,
             read: if reads_base { token } else { Token(0) },
         })
     }
@@ -2391,6 +2540,7 @@ fn buffer_rotation(record: &PresentRecord) -> Rotation {
 fn stage_target(stage: &Stage) -> (PoolId, &Tiles) {
     match stage {
         Stage::Ingest { into, tiles }
+        | Stage::Dedither { into, tiles, .. }
         | Stage::Video { into, tiles, .. }
         | Stage::Upscale { into, tiles, .. }
         | Stage::Output { into, tiles, .. } => (*into, tiles),
@@ -2463,6 +2613,8 @@ mod tests {
             rotation: Rotation::None,
             upscaler,
             background: [0.; 3],
+            dedither: false,
+            profile: Default::default(),
             damage_overlay: false,
         };
         let mut display = Display::new(
