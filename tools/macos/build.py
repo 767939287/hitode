@@ -94,7 +94,7 @@ def download(url: str, attempts: int = 5) -> bytes:
 
 def remap_flags() -> list[str]:
     return [f'--remap-path-prefix={source}={target}' for source, target in [
-        (Path.home(), '/home'),
+        (Path.home(), '/build-home'),
         (Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')).resolve(), '/cargo'),
         (Path(os.environ.get('RUSTUP_HOME', Path.home() / '.rustup')).resolve(), '/rustup'),
         (ROOT, '/hitode'),

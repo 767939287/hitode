@@ -5,6 +5,7 @@ import type { LibrarySort } from "./arrange";
 import type { Source } from "./metadata";
 import { snapCollageScale } from "./collage";
 import { normalizeGlobalScale, type Scale } from "./scaling";
+import { DEFAULT_BADGES, knownBadges, type CoverBadges } from "./cover-badges";
 
 export type Theme = "system" | "light" | "dark";
 export type Accent = "blue" | "sky" | "teal" | "green" | "amber" | "pink" | "violet" | "graphite";
@@ -80,6 +81,8 @@ export interface Prefs extends DisplayEffects {
   blurAdult: boolean;
   cardText: "left" | "center" | "hidden";
   dimOfflineCards: boolean;
+  /** What each corner of a library cover shows. */
+  coverBadges: CoverBadges;
   language: Language;
   scale: Scale;
   filter: Filter;
@@ -152,6 +155,7 @@ const defaults: Prefs = {
   blurAdult: true,
   cardText: "center",
   dimOfflineCards: true,
+  coverBadges: DEFAULT_BADGES,
   language: "auto",
   scale: "fit",
   filter: "off",
@@ -212,6 +216,7 @@ function load(): Prefs {
         ...saved,
         scale: normalizeGlobalScale(saved.scale),
         subtitleStyle: { ...defaultSubtitleStyle, ...saved.subtitleStyle },
+        coverBadges: knownBadges(saved.coverBadges),
       };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
       if (!["inherit", "off", "anime4k", "cunny", "artcnn", "k7", "fdat-denoise", "fdat-detail"].includes(values.coverFilter)) {

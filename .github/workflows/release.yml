@@ -256,7 +256,11 @@ jobs:
           fi
           python3 tools/macos/build.py --android
           cd apps/adv-launcher
+          # Rust's remapping does not cover the native objects linked into the launcher.
+          native_maps="-ffile-prefix-map=$HOME=/build-home -ffile-prefix-map=$RUNNER_TEMP=/build-temp -ffile-prefix-map=$GITHUB_WORKSPACE=/hitode"
           PATH="$GITHUB_WORKSPACE/target/android-ffmpeg/bin:$PATH" \
+            CFLAGS="${CFLAGS:+$CFLAGS }$native_maps" \
+            CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }$native_maps" \
             pnpm tauri android build --ci --apk --target aarch64
           apk=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
           if [[ "$CARGO_PROFILE_RELEASE_STRIP" == none ]]; then

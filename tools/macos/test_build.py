@@ -51,6 +51,22 @@ class BuildTests(unittest.TestCase):
             self.assertTrue(result.startswith('/hitode/target/'), result)
             self.assertNotIn(str(Path.home()), result)
 
+    # spec: HOST-PKG-6
+    def test_release_debug_info_remaps_home_paths_outside_the_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            source = home / 'fixture' / 'probe.rs'
+            source.parent.mkdir()
+            source.write_text('fn main() { println!("{}", file!()); }')
+            binary = home / 'probe'
+            with mock.patch.object(Path, 'home', return_value=home):
+                flags = build.remap_flags()
+            subprocess.run(['rustc', '-Cdebuginfo=line-tables-only', *flags, str(source),
+                            '-o', str(binary)], check=True)
+            self.assertEqual(subprocess.check_output([str(binary)], text=True).strip(),
+                             '/build-home/fixture/probe.rs')
+            self.assertNotIn(os.fsencode(home), binary.read_bytes())
+
     # spec: HOST-PKG-1
     def test_decode_only_configuration_covers_media_contract(self):
         profile = json.loads(build.PROFILE.read_text())
