@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { t } from "../lib/i18n.svelte";
-  import { initialSmbPath, network } from "../lib/network.svelte";
+  import { initialSmbPath, network, networkError, type ServerChild } from "../lib/network.svelte";
   import { nav } from "../lib/nav.svelte";
   import Icon from "./Icon.svelte";
   import { storageSize } from "../lib/storage";
@@ -54,7 +54,8 @@
   });
 
   $effect(() => nav.onBack(() => {
-    close();
+    if (showRemote) backRemote();
+    else close();
     return true;
   }));
   let error = $state("");
@@ -77,7 +78,10 @@
   }
   let remoteServer = $state("");
   let remotePath = $state("");
-  let remoteChildren = $state<{ name: string; directory: boolean; size: number }[]>([]);
+  let showRemote = $state(false);
+  let remoteChildren = $state<ServerChild[]>([]);
+  let remoteSelection = $state<string[]>([]);
+  let remoteLabel = $state("");
   let browsingRemote = $state(false);
   let browseGeneration = 0;
   let stagedPath = $state<string | null>(null);
@@ -100,14 +104,7 @@
     browseGeneration++;
     browsingRemote = false;
     remoteChildren = [];
-  }
-
-  function changeRemoteSource(server: string, path: string) {
-    if (server === remoteServer && path === remotePath) return;
-    invalidateSource();
-    resetBrowse();
-    remoteServer = server;
-    remotePath = path;
+    remoteSelection = [];
   }
 
   let editingTarget = $state(false);
@@ -124,24 +121,12 @@
   const ANCHORS: Anchor[] = ["gameDir", "userProfile", "programData", "programFiles", "driveCRoot"];
 
   let currentOrigin = $state<{ serverId: string; path: string; savePath: string | null } | null>(null);
-  const atGameRoot = $derived(currentOrigin !== null && remoteServer === currentOrigin.serverId && remotePath.trim() === currentOrigin.path);
-  $effect(() => {
-    const generation = importGeneration;
-    const id = gameId;
-    let live = true;
-    void network.load().catch(() => {});
-    void network.currentOrigin(id).then((origin) => {
-      if (!live) return;
-      currentOrigin = origin;
-      if (generation === importGeneration && !remoteServer && !remotePath && !sourceBusy && !paths.length) {
-        useCurrentOrigin();
-      }
-    }).catch(() => {});
-    return () => { live = false; };
-  });
+  const smbServers = $derived(network.servers.filter((server) => server.kind === "smb"));
+  const remoteTitle = $derived(smbServers.find((server) => server.id === remoteServer)?.name ?? "SMB");
   const sourceLabel = $derived.by(() => {
     if (!paths.length) return "";
-    const first = isRemoteSource ? remotePath : paths[0] ?? "";
+    if (isRemoteSource) return remoteLabel;
+    const first = paths[0] ?? "";
     const name = first.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? first;
     return paths.length > 1 ? t("{0} 等 {1} 项", name, paths.length) : name;
   });
@@ -172,9 +157,9 @@
       const nextPlan = await previewImport(gameId, nextPaths, { setId, ...requestedTarget });
       if (generation !== importGeneration) return;
       plan = nextPlan;
-      mode = nextPlan.suggestedMode;
+      mode = isRemoteSource ? "merge" : nextPlan.suggestedMode;
       if (!newSetName.trim() || !useOverride) {
-        newSetName = defaultImportSetName(nextPlan, isRemoteSource ? [remotePath] : nextPaths);
+        newSetName = defaultImportSetName(nextPlan, isRemoteSource ? [remoteLabel] : nextPaths);
       }
       if (nextPlan.targetAnchor) overrideAnchor = nextPlan.targetAnchor;
       if (nextPlan.targetPath) overridePath = nextPlan.targetPath;
@@ -222,15 +207,61 @@
     }
   }
 
-  function useCurrentOrigin() {
-    if (!currentOrigin?.serverId) return;
-    changeRemoteSource(currentOrigin.serverId, currentOrigin.savePath ?? currentOrigin.path);
-    if (!currentOrigin.savePath) void browseRemote();
+  async function openRemote() {
+    if (sourceBusy) return;
+    showRemote = true;
+    resetBrowse();
+    remoteServer = "";
+    remotePath = "";
+    currentOrigin = null;
+    browsingRemote = true;
+    error = "";
+    const generation = browseGeneration;
+    try {
+      await network.load();
+      const origin = await network.currentOrigin(gameId);
+      if (generation !== browseGeneration) return;
+      currentOrigin = origin;
+      if (origin) void browseRemote(origin.serverId, origin.savePath ?? origin.path);
+      else if (smbServers.length === 1) {
+        const [server] = smbServers;
+        if (server) void browseRemote(server.id, initialSmbPath(server).join("/"));
+      }
+    } catch (e) {
+      if (generation === browseGeneration) error = networkError(e);
+    } finally {
+      if (generation === browseGeneration) browsingRemote = false;
+    }
   }
 
-  async function browseRemote(path = remotePath.trim()) {
-    if (!remoteServer || sourceBusy) return;
-    changeRemoteSource(remoteServer, path);
+  function backRemote() {
+    if (pullingRemote || loading) {
+      invalidateSource();
+      error = "";
+      return;
+    }
+    if (remotePath) {
+      void browseRemote(remoteServer, remotePath.split("/").slice(0, -1).join("/"));
+      return;
+    }
+    resetBrowse();
+    error = "";
+    if (remoteServer) remoteServer = "";
+    else showRemote = false;
+  }
+
+  function leaveRemote() {
+    if (pullingRemote || loading) invalidateSource();
+    resetBrowse();
+    error = "";
+    showRemote = false;
+  }
+
+  async function browseRemote(server: string, path: string) {
+    if (sourceBusy) return;
+    resetBrowse();
+    remoteServer = server;
+    remotePath = path;
     const generation = ++browseGeneration;
     browsingRemote = true;
     error = "";
@@ -239,7 +270,7 @@
       if (generation !== browseGeneration) return;
       remoteChildren = listed;
     } catch (e) {
-      if (generation === browseGeneration) error = String(e);
+      if (generation === browseGeneration) error = networkError(e);
     } finally {
       if (generation === browseGeneration) browsingRemote = false;
     }
@@ -247,8 +278,10 @@
 
   async function pullRemote() {
     const server = remoteServer;
-    const path = remotePath.trim();
-    if (!server || !path || sourceBusy || browsingRemote || atGameRoot) return;
+    const path = remotePath;
+    const files = [...remoteSelection];
+    const [firstFile] = files;
+    if (!server || !path || !firstFile || sourceBusy || browsingRemote) return;
     invalidateSource();
     const generation = importGeneration;
     pullingRemote = true;
@@ -256,21 +289,23 @@
     const task = crypto.randomUUID();
     downloadTask = task;
     try {
-      const staged = await network.stageForImport(server, path, task);
+      const staged = await network.stageForImport(server, path, files, task);
       if (generation !== importGeneration) {
-        await network.releaseImportStage(staged).catch(() => {});
+        if (staged) await network.releaseImportStage(staged).catch(() => {});
         return;
       }
       if (!staged) throw new Error(t("远端存档下载失败"));
       stagedPath = staged;
+      remoteLabel = files.length === 1 ? firstFile : t("{0} 等 {1} 项", firstFile, files.length);
       paths = [staged];
       overridePath = "";
       newSetName = "";
       asNewSet = true;
       revertAfterRun = false;
       await loadPreview(paths, false, generation);
+      if (generation === importGeneration && plan) showRemote = false;
     } catch (e) {
-      if (generation === importGeneration) error = String(e);
+      if (generation === importGeneration) error = networkError(e);
     } finally {
       if (downloadTask === task) downloadTask = null;
       if (generation === importGeneration) pullingRemote = false;
@@ -344,8 +379,8 @@
 <div class="imp">
   <div class="imp-top">
     <div class="imp-head">
-      <h2>{t("导入存档")}</h2>
-      {#if sourceLabel}<div class="mono ellipsis">{sourceLabel}</div>{/if}
+      <h2>{showRemote ? t("从 SMB 选择存档") : t("导入存档")}</h2>
+      {#if !showRemote && sourceLabel}<div class="mono ellipsis">{sourceLabel}</div>{/if}
     </div>
     <button class="icon-btn" aria-label={t("关闭")} onclick={close} disabled={running}>
       <Icon name="close" stroke={1.5} />
@@ -355,54 +390,66 @@
   <div class="imp-body">
     {#if error}<p class="err" role="alert">{error}</p>{/if}
 
-    <div class="pick-row">
-      <button class="secondary" disabled={loading || running || pullingRemote} onclick={() => void pickSource(false)}>
-        {t("选择文件…")}
-      </button>
-      <button class="quiet" disabled={loading || running || pullingRemote} onclick={() => void pickSource(true)}>
-        {t("选择存档文件夹…")}
-      </button>
-    </div>
-    <div class="remote-pull">
-      <select value={remoteServer} disabled={running} onchange={(event) => {
-        const id = event.currentTarget.value;
-        const server = network.servers.find((s) => s.id === id);
-        changeRemoteSource(id, server ? initialSmbPath(server).join("/") : "");
-        if (server) void browseRemote();
-      }} aria-label={t("SMB 服务器")}>
-        <option value="">{t("选择 SMB 服务器")}</option>
-        {#each network.servers.filter((s) => s.kind === "smb") as server (server.id)}
-          <option value={server.id}>{server.name}</option>
-        {/each}
-      </select>
-      <input value={remotePath} disabled={running} oninput={(event) => changeRemoteSource(remoteServer, event.currentTarget.value)} placeholder={t("远端存档文件夹，如 saves/game1")} />
-      <button class="quiet" disabled={loading || running || pullingRemote || browsingRemote || !remoteServer} onclick={() => void browseRemote()}>
-        {browsingRemote ? t("正在浏览…") : t("浏览")}
-      </button>
-      {#if currentOrigin?.serverId}
-        <button class="quiet" disabled={loading || running || pullingRemote || browsingRemote} onclick={useCurrentOrigin}>{t("使用当前游戏来源")}</button>
+    {#if showRemote}
+      <div class="pick-row">
+        {#if remoteServer}<button class="quiet" onclick={backRemote} disabled={sourceBusy}>{remotePath ? t("返回上级") : t("SMB 服务器")}</button>{/if}
+        {#if currentOrigin && (remoteServer !== currentOrigin.serverId || remotePath !== (currentOrigin.savePath ?? currentOrigin.path))}
+          {@const origin = currentOrigin}
+          <button class="quiet" disabled={sourceBusy} onclick={() => void browseRemote(origin.serverId, origin.savePath ?? origin.path)}>{t("使用当前游戏来源")}</button>
+        {/if}
+      </div>
+      {#if remoteServer}
+        <div class="remote-location mono">{remoteTitle}{remotePath ? ` / ${remotePath}` : ""}</div>
+        <p class="muted">{t("这里只选择单独的存档文件。ZIP 和 HTSAVE 请下载到本机后，从「选择文件」导入。")}</p>
       {/if}
-      {#if remoteServer && (remotePath.trim() || remoteChildren.length)}
+      {#if browsingRemote}
+        <p class="muted" role="status">{t("正在浏览…")}</p>
+      {:else if !remoteServer}
         <div class="remote-list">
-          {#if remotePath.trim()}<button class="quiet sm" disabled={sourceBusy} onclick={() => void browseRemote(remotePath.trim().split("/").slice(0, -1).join("/"))}>{t("返回上级")}</button>{/if}
-          {#each remoteChildren as child (child.name)}
-            {#if child.directory}
-              <button class="quiet remote-child" onclick={() => void browseRemote(remotePath.trim() ? `${remotePath.trim()}/${child.name}` : child.name)}>
-                <Icon name="folder" size={15} />{child.name}
-              </button>
-            {/if}
+          {#each smbServers as server (server.id)}
+            <button class="quiet remote-child" onclick={() => void browseRemote(server.id, initialSmbPath(server).join("/"))}>
+              <Icon name="disk" size={18} /><span>{server.name}</span>
+            </button>
+          {:else}
+            <p class="muted">{t("请先在网络页面添加 SMB 服务器。")}</p>
           {/each}
         </div>
+      {:else}
+        <div class="remote-list">
+          {#each remoteChildren as child}
+            {#if child.directory}
+              <button class="quiet remote-child" disabled={sourceBusy} onclick={() => void browseRemote(remoteServer, remotePath ? `${remotePath}/${child.name}` : child.name)}>
+                <Icon name="folder" size={18} /><span>{child.name}</span>
+              </button>
+            {:else if child.selectable}
+              <label class="item remote-child">
+                <input type="checkbox" value={child.name} bind:group={remoteSelection} disabled={sourceBusy} />
+                <span class="name">{child.name}</span><span class="size">{storageSize(child.size)}</span>
+              </label>
+            {/if}
+          {/each}
+          {#if !error && !remoteChildren.some((child) => child.directory || child.selectable)}
+            <p class="muted">{t("此目录没有可选文件。")}</p>
+          {/if}
+        </div>
       {/if}
-      {#if atGameRoot}<p class="muted">{t("请选择存档子目录，不会下载整个游戏目录。")}</p>{/if}
-      <button class="quiet" disabled={sourceBusy || browsingRemote || atGameRoot || !remoteServer || !remotePath.trim()} onclick={() => void pullRemote()}>
-        {pullingRemote ? t("正在下载…") : t("从 SMB 读取")}
-      </button>
-    </div>
+      <div class="foot">
+        <button class="quiet" onclick={leaveRemote}>{t("取消")}</button>
+        <button class="primary" disabled={sourceBusy || browsingRemote || !remoteSelection.length} onclick={() => void pullRemote()}>
+          {pullingRemote ? t("正在下载…") : t("预览所选文件（{0}）", remoteSelection.length)}
+        </button>
+      </div>
+    {:else}
+      <div class="pick-row">
+        <button class="secondary" disabled={sourceBusy} onclick={() => void pickSource(false)}>{t("选择文件…")}</button>
+        <button class="quiet" disabled={sourceBusy} onclick={() => void pickSource(true)}>{t("选择存档文件夹…")}</button>
+        <button class="quiet" disabled={sourceBusy} onclick={() => void openRemote()}>{t("从 SMB 选择存档")}</button>
+      </div>
+    {/if}
 
-    {#if loading}
+    {#if !showRemote && loading}
       <p class="muted">{t("正在处理…")}</p>
-    {:else if plan}
+    {:else if !showRemote && plan}
       <div class="sec">
         <div class="row">
           <span class="lbl">{t("目标目录")}</span>
@@ -520,14 +567,15 @@
               <span>{t("我确认写入当前存档集（导入前会先备份）")}</span>
               <input type="checkbox" bind:checked={confirmedActiveWrite} disabled={running} />
             </label>
-          {/if}
-          <div class="row">
-            <span class="lbl">{t("写入模式")}</span>
-            <div class="seg mode-seg" {@attach segGlide}>
-              <button class="seg-btn" class:on={mode === "replace"} onclick={() => (mode = "replace")}>{t("替换目录内存档")}</button>
-              <button class="seg-btn" class:on={mode === "merge"} onclick={() => (mode = "merge")}>{t("合并写入")}</button>
+          {:else}
+            <div class="row">
+              <span class="lbl">{t("写入模式")}</span>
+              <div class="seg mode-seg" {@attach segGlide}>
+                <button class="seg-btn" class:on={mode === "replace"} onclick={() => (mode = "replace")}>{t("替换目录内存档")}</button>
+                <button class="seg-btn" class:on={mode === "merge"} onclick={() => (mode = "merge")}>{t("合并写入")}</button>
+              </div>
             </div>
-          </div>
+          {/if}
         {/if}
       </div>
 
@@ -542,14 +590,23 @@
 </div>
 
 <style>
+  .remote-location { overflow-wrap: anywhere; }
   .remote-list {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
+    flex-direction: column;
+    max-height: 45dvh;
+    overflow-y: auto;
   }
-  .remote-child { display: inline-flex; align-items: center; gap: 5px; }
+  .remote-child {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 10px;
+    min-height: 44px;
+    text-align: start;
+    overflow-wrap: anywhere;
+  }
+  .remote-child .size { margin-inline-start: auto; }
   .imp {
     display: flex;
     flex-direction: column;
@@ -576,9 +633,6 @@
     flex-direction: column;
     gap: 16px;
   }
-  .remote-pull { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
-  .remote-pull select, .remote-pull input { min-width: 180px; }
-
   .pick-row {
     display: flex;
     flex-wrap: wrap;

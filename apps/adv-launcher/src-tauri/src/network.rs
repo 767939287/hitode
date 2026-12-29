@@ -191,102 +191,105 @@ fn valid_remote_path(path: &str, allow_root: bool) -> bool {
         })
 }
 
+fn select_import_file(child: &Listed) -> bool {
+    let name = &child.name;
+    let archive = name.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("htsave")
+    });
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    !child.directory
+        && !child.unsized_file
+        && child.version.size <= MAX_FILE_BYTES
+        && valid_remote_path(name, false)
+        && !name.contains(['/', ':', '<', '>', '"', '|', '?', '*'])
+        && !name.chars().any(char::is_control)
+        && !name.ends_with([' ', '.'])
+        && !reserved
+        && !archive
+        && !litter(name)
+        && !crate::save_archive::is_blocked_executable_path(name)
+        && !crate::save_archive::is_protected_asset_path(name)
+}
+
 fn stage_remote(
     remote: &dyn Remote,
     remote_path: &str,
+    files: &[String],
     stage: &Path,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    if !valid_remote_path(remote_path, false) {
+    if !valid_remote_path(remote_path, false)
+        || files.is_empty()
+        || files.len() > MAX_IMPORT_ENTRIES
+    {
         return Err("network_address".into());
     }
-    let mut folders = vec![(String::new(), stage.to_path_buf(), 0_usize)];
-    let mut total = 0_u64;
     let mut remaining = MAX_IMPORT_ENTRIES;
+    let listed = remote.list_for_import(remote_path, &mut remaining, cancelled)?;
+    let mut by_name = BTreeMap::new();
+    for child in listed {
+        let key =
+            crate::saves::normalize_nfc(child.name.trim().trim_end_matches('.')).to_lowercase();
+        by_name.entry(key).or_insert_with(Vec::new).push(child);
+    }
+    let mut total = 0;
     let mut names = BTreeSet::new();
-    while let Some((relative, local, depth)) = folders.pop() {
+    let mut selected = Vec::with_capacity(files.len());
+    for name in files {
+        let key = crate::saves::normalize_nfc(name.trim().trim_end_matches('.')).to_lowercase();
+        let children = by_name.get(&key).ok_or("network_missing")?;
+        if children.len() != 1 || !names.insert(key) {
+            return Err("network_ambiguous".into());
+        }
+        let child = &children[0];
+        if &child.name != name || !select_import_file(child) {
+            return Err("network_address".into());
+        }
+        total += child.version.size;
+        if total > MAX_STAGE_BYTES {
+            return Err("network_storage".into());
+        }
+        selected.push(child);
+    }
+
+    let mut buffer = vec![0_u8; STAGE_CHUNK];
+    for child in selected {
         if cancelled.load(Ordering::Acquire) {
             return Err("network_cancelled".into());
         }
-        if depth > MAX_DEPTH {
-            return Err("network_address".into());
-        }
-        if local.exists() {
-            if !local
-                .symlink_metadata()
-                .map_err(|e| e.to_string())?
-                .is_dir()
-            {
-                return Err("network_address".into());
-            }
-        } else {
-            fs::create_dir(&local).map_err(|e| e.to_string())?;
-        }
-        for child in
-            remote.list_for_import(&join(remote_path, &relative), &mut remaining, cancelled)?
-        {
+        let path = join(remote_path, &child.name);
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(stage.join(&child.name))
+            .map_err(|e| e.to_string())?;
+        let mut offset = 0;
+        while offset < child.version.size {
             if cancelled.load(Ordering::Acquire) {
                 return Err("network_cancelled".into());
             }
-            if litter(&child.name) {
-                continue;
-            }
-            if child.name.is_empty()
-                || child.name == "."
-                || child.name == ".."
-                || child.name.contains('/')
-                || child.name.contains('\\')
-                || child.name.contains(':')
-                || child.name.contains('\0')
-            {
-                return Err("network_address".into());
-            }
-            let child_rel = join(&relative, &child.name);
-            let key = child_rel
-                .split('/')
-                .map(|part| {
-                    crate::saves::normalize_nfc(part.trim().trim_end_matches('.')).to_lowercase()
-                })
-                .collect::<Vec<_>>()
-                .join("/");
-            if child.unsized_file || !names.insert(key) {
-                return Err("network_address".into());
-            }
-            let child_local = local.join(&child.name);
-            if child.directory {
-                folders.push((child_rel, child_local, depth + 1));
-                continue;
-            }
-            let size = child.version.size;
-            total = total
-                .checked_add(size)
-                .ok_or_else(|| "network_storage".to_owned())?;
-            if size > MAX_FILE_BYTES || total > MAX_STAGE_BYTES {
-                return Err("network_storage".into());
-            }
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&child_local)
-                .map_err(|e| e.to_string())?;
-            let mut offset = 0_u64;
-            let mut buffer = vec![0_u8; STAGE_CHUNK];
-            while offset < size {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("network_cancelled".into());
-                }
-                let len = (size - offset).min(buffer.len() as u64) as usize;
-                remote
-                    .read(
-                        &join(remote_path, &child_rel),
-                        &child.version,
-                        offset,
-                        &mut buffer[..len],
-                    )
-                    .map_err(String::from)?;
-                io::Write::write_all(&mut output, &buffer[..len]).map_err(|e| e.to_string())?;
-                offset += len as u64;
-            }
+            let len = (child.version.size - offset).min(buffer.len() as u64) as usize;
+            remote
+                .read(&path, &child.version, offset, &mut buffer[..len])
+                .map_err(String::from)?;
+            io::Write::write_all(&mut output, &buffer[..len]).map_err(|e| e.to_string())?;
+            offset += len as u64;
         }
     }
     Ok(())
@@ -1052,6 +1055,7 @@ pub struct Child {
     name: String,
     directory: bool,
     size: u64,
+    selectable: bool,
 }
 
 #[tauri::command]
@@ -1090,6 +1094,7 @@ pub async fn network_browse(
                     && !child.name.contains('\0')
             })
             .map(|child| Child {
+                selectable: for_import && !path.is_empty() && select_import_file(&child),
                 name: child.name,
                 directory: child.directory,
                 size: child.version.size,
@@ -1156,6 +1161,7 @@ pub async fn network_stage_for_import(
     app: AppHandle,
     server: String,
     path: String,
+    files: Vec<String>,
     task: String,
 ) -> Reply<PathBuf> {
     let home = Home::of(&app)?;
@@ -1196,7 +1202,7 @@ pub async fn network_stage_for_import(
         fs::create_dir(&stage).map_err(|e| e.to_string())?;
         let result = (|| {
             let remote = home.connect_server(&server)?;
-            stage_remote(remote.as_ref(), &path, &stage, &cancelled)?;
+            stage_remote(remote.as_ref(), &path, &files, &stage, &cancelled)?;
             if cancelled.load(Ordering::Acquire) {
                 return Err("network_cancelled".into());
             }

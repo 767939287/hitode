@@ -23,6 +23,7 @@ export interface ServerChild {
   name: string;
   directory: boolean;
   size: number;
+  selectable?: boolean;
 }
 
 export interface NetworkProgress {
@@ -179,11 +180,14 @@ class Network {
   }
 
   browse(server: string, path: string, forImport = false): Promise<ServerChild[]> {
-    return call("network_browse", { server, path, forImport }, PREVIEW_CHILDREN);
+    const examples = forImport && path
+      ? [...PREVIEW_CHILDREN, { name: "slot01.sav", directory: false, size: 8192, selectable: true }]
+      : PREVIEW_CHILDREN;
+    return call("network_browse", { server, path, forImport }, examples);
   }
 
-  stageForImport(server: string, path: string, task: string): Promise<string> {
-    return call("network_stage_for_import", { server, path, task }, "");
+  stageForImport(server: string, path: string, files: string[], task: string): Promise<string> {
+    return call("network_stage_for_import", { server, path, files, task }, preview ? "preview-smb" : "");
   }
 
   cancelImportStage(task: string): Promise<void> {

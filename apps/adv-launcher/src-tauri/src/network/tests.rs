@@ -395,10 +395,71 @@ fn cancelled_save_import_does_not_create_a_staging_directory() {
     let remote = Fake(vec![("share/saves/slot.sav", 4)]);
     let cancelled = AtomicBool::new(true);
     assert_eq!(
-        stage_remote(&remote, "share/saves", &stage, &cancelled),
+        stage_remote(
+            &remote,
+            "share/saves",
+            &["slot.sav".into()],
+            &stage,
+            &cancelled
+        ),
         Err("network_cancelled".into())
     );
     assert!(!stage.exists());
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
+#[test]
+fn save_import_stages_only_the_selected_files() {
+    let home = home("selected-save-import");
+    let remote = Fake(vec![
+        ("share/saves/slot.sav", 4),
+        ("share/saves/slot2.sav", 3),
+        ("share/saves/game.exe", 9),
+        ("share/saves/backup.HTSAVE", 9),
+        ("share/saves/backup.htsave.ZIP", 9),
+        ("share/saves/other/save.dat", 8),
+        ("share/saves/unselected.sav", 7),
+    ]);
+    let cancelled = AtomicBool::new(false);
+    let names = |files: &[&str]| {
+        files
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for rejected in [
+        &["slot.sav", "other"][..],
+        &["slot.sav", "game.exe"],
+        &["slot.sav", "backup.HTSAVE"],
+        &["slot.sav", "backup.htsave.ZIP"],
+        &["slot.sav", "../unselected.sav"],
+        &["slot.sav", "SLOT.SAV"],
+    ] {
+        assert!(
+            stage_remote(
+                &remote,
+                "share/saves",
+                &names(rejected),
+                &home.0,
+                &cancelled
+            )
+            .is_err()
+        );
+        assert!(!home.0.join("slot.sav").exists());
+    }
+    stage_remote(
+        &remote,
+        "share/saves",
+        &names(&["slot.sav", "slot2.sav"]),
+        &home.0,
+        &cancelled,
+    )
+    .unwrap();
+    assert_eq!(fs::read(home.0.join("slot.sav")).unwrap().len(), 4);
+    assert_eq!(fs::read(home.0.join("slot2.sav")).unwrap().len(), 3);
+    for unselected in ["game.exe", "other", "unselected.sav"] {
+        assert!(!home.0.join(unselected).exists());
+    }
     fs::remove_dir_all(&home.0).unwrap();
 }
 
