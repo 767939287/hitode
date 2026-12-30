@@ -57,11 +57,10 @@ describe("custom frame geometry", () => {
     assert.equal(arrange({ ...base, game: shrunk }).kind, "side");
   });
 
-  it("offers an exact full-size 3:2 tablet preset", () => {
-    const preset = ASPECT_PRESETS.find(({ label }) => label === "3:2");
-    assert.ok(preset);
+  it("preserves saved 3:2 custom frames without a dedicated preset", () => {
+    assert.equal(ASPECT_PRESETS.some(({ aspect }) => aspect === 1500), false);
     const area = { x: 0, y: 0, width: 2400, height: 1600 };
-    assert.deepEqual(customRect(area, preset.aspect, 1000), area);
+    assert.deepEqual(customRect(area, 1500, 1000), area);
   });
 
   it("formats standard and arbitrary aspect labels", () => {
