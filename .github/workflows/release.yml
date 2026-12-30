@@ -223,6 +223,7 @@ jobs:
     timeout-minutes: 150
     env:
       RUST_TARGET: aarch64-linux-android
+      HITODE_ANDROID_ID_SUFFIX: tabletdebug
     steps:
       - *checkout-tag
       - *check-version
@@ -316,6 +317,8 @@ jobs:
           version="${TAG#v}"
           tools="$ANDROID_HOME/build-tools/36.0.0"
           test -x "$tools/apksigner" || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" > /dev/null
+          apk="$RUNNER_TEMP/android/Hitode-$version-android-arm64-unsigned.apk"
+          "$tools/aapt" dump badging "$apk" | grep -F "package: name='org.hitode.launcher.tabletdebug'"
           keystore="$RUNNER_TEMP/release.p12"
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keystore"
           mkdir -p "$RUNNER_TEMP/dist"

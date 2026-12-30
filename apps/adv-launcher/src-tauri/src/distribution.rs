@@ -354,8 +354,12 @@ impl Cache {
                     }
                     continue;
                 }
-                let out = open_private(&self.root.join(f.name))?;
-                let meta = out.metadata()?;
+                let report = |operation: &str, error: &io::Error| {
+                    log::warn!(target: "hitode::launch", "Wine cache {operation} {}: {error}", f.name);
+                };
+                let out = open_private(&self.root.join(f.name))
+                    .inspect_err(|error| report("open", error))?;
+                let meta = out.metadata().inspect_err(|error| report("stat", error))?;
                 if self.deferred.get(&(meta.dev(), meta.ino())) != Some(&id)
                     || meta.len() != f.len as u64
                 {
@@ -364,7 +368,11 @@ impl Cache {
                 if meta.mode() & 0o777 != DEFERRED {
                     return Err(invalid("Wine file already published"));
                 }
-                publish(&mut reader, out, f, meta.modified()?, &mut buf)?;
+                let modified = meta
+                    .modified()
+                    .inspect_err(|error| report("mtime", error))?;
+                publish(&mut reader, out, f, modified, &mut buf)
+                    .inspect_err(|error| report("publish", error))?;
                 self.ready[id] = true;
             }
             if limit == block.files.len() && reader.read(&mut [0])? != 0 {

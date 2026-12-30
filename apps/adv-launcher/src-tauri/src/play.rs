@@ -727,7 +727,13 @@ impl Playback {
         let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
         let game = id.to_owned();
         tauri::async_runtime::spawn_blocking(move || {
-            crate::distribution::prepare_for(&app_data, Some(&game), prediction.as_deref())
+            let result =
+                crate::distribution::prepare_for(&app_data, Some(&game), prediction.as_deref());
+            #[cfg(target_os = "android")]
+            let result = result.inspect_err(|_| {
+                log::warn!(target: "hitode::launch", "Android launch failed: Wine distribution");
+            });
+            result
         })
         .await
         .map_err(|e| e.to_string())??;

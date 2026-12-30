@@ -303,6 +303,15 @@ fn with_session<R>(f: impl FnOnce(&mut Host, &Session) -> R) -> Result<R, String
     })
 }
 
+fn launch_failure(stage: &str, error: String) -> String {
+    if error.contains("(os error 13)") {
+        log::warn!(target: "hitode::launch", "Android launch failed: {stage} (os error 13)");
+        format!("{stage}: {error}")
+    } else {
+        error
+    }
+}
+
 #[tauri::command]
 pub async fn start_game(
     window: WebviewWindow,
@@ -311,13 +320,23 @@ pub async fn start_game(
     playback: Playback,
 ) -> Result<(), String> {
     let filter = crate::play::upscaler(&filter)?;
-    let files = window.state::<crate::game_storage::Activity>().acquire()?;
-    let launch = playback.launch(window.app_handle(), &id)?;
+    let files = window
+        .state::<crate::game_storage::Activity>()
+        .acquire()
+        .map_err(|error| launch_failure("storage access", error))?;
+    let launch = playback
+        .launch(window.app_handle(), &id)
+        .map_err(|error| launch_failure("game lookup", error))?;
     let script = playback.script();
     let exe_for_saves = launch.exe.clone();
-    let (options, console, save_mode) = playback.prepare(window.app_handle(), &id, launch).await?;
+    let (options, console, save_mode) = playback
+        .prepare(window.app_handle(), &id, launch)
+        .await
+        .map_err(|error| launch_failure("launch preparation", error))?;
     let (save_set_id, revert_to_set_id) = if save_mode == crate::saves::MergeMode::MainGame {
-        crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves).await?
+        crate::save_sets::prepare_for_launch(window.app_handle(), &id, exe_for_saves)
+            .await
+            .map_err(|error| launch_failure("save preparation", error))?
     } else {
         (None, None)
     };
@@ -450,9 +469,11 @@ pub async fn start_game(
         if script {
             return Ok(());
         }
-        android::set_game_mode(host_window.app_handle(), true).map_err(|e| e.to_string())
+        android::set_game_mode(host_window.app_handle(), true)
+            .map_err(|error| launch_failure("enter game mode", error.to_string()))
     })
     .await
+    .map_err(|error| launch_failure("Android session", error))
 }
 
 /// Asks the running game to close, or forces it.
