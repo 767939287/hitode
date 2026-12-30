@@ -20,7 +20,7 @@ android {
     namespace = "org.hitode.launcher"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "org.hitode.launcher"
+        applicationId = "org.hitode.launcher.tablet"
         // A suffix installs a test build beside the signed release (tools/macos/package_launcher.py).
         System.getenv("HITODE_ANDROID_ID_SUFFIX")?.let { applicationIdSuffix = ".$it" }
         minSdk = 29

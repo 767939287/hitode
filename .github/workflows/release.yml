@@ -316,12 +316,15 @@ jobs:
           version="${TAG#v}"
           tools="$ANDROID_HOME/build-tools/36.0.0"
           test -x "$tools/apksigner" || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" > /dev/null
+          apk="$RUNNER_TEMP/android/Hitode-$version-android-arm64-unsigned.apk"
+          if [[ "$TAG" == v*-android.tablet-3x2.* ]]; then
+            "$tools/aapt" dump badging "$apk" | grep -F "package: name='org.hitode.launcher.tablet'"
+          fi
           keystore="$RUNNER_TEMP/release.p12"
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keystore"
           mkdir -p "$RUNNER_TEMP/dist"
           "$tools/apksigner" sign --ks "$keystore" --ks-key-alias hitode --ks-pass env:KS_PASS \
-            --out "$RUNNER_TEMP/dist/Hitode-$version-android-arm64.apk" \
-            "$RUNNER_TEMP/android/Hitode-$version-android-arm64-unsigned.apk"
+            --out "$RUNNER_TEMP/dist/Hitode-$version-android-arm64.apk" "$apk"
           rm -f "$keystore" "$RUNNER_TEMP"/dist/*.idsig
           "$tools/apksigner" verify "$RUNNER_TEMP/dist/Hitode-$version-android-arm64.apk"
           python3 tools/android/check-apk.py "$RUNNER_TEMP/dist/Hitode-$version-android-arm64.apk"
