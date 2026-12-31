@@ -1,4 +1,7 @@
 <resources>
+    <string name="lockscreen_playback">ロック中の再生</string>
+    <string name="lockscreen_playback_notification">現在のゲームで有効になっています。</string>
+    <string name="stop_lockscreen_playback">ロック中の再生を停止</string>
     <string name="spen_air_click">クリックのショートカット</string>
     <string name="spen_air_double_click">ダブルクリックのショートカット</string>
     <string name="spen_air_swipe_up">上スワイプのショートカット</string>

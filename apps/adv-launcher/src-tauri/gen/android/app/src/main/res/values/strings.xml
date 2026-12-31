@@ -1,4 +1,7 @@
 <resources>
+    <string name="lockscreen_playback">Lock screen playback</string>
+    <string name="lockscreen_playback_notification">Enabled for the current game.</string>
+    <string name="stop_lockscreen_playback">Stop lock screen playback</string>
     <string name="app_name">"Hitode"</string>
     <string name="main_activity_title">"Hitode"</string>
     <!-- S Pen air action names in Samsung's settings; Hitode's pause menu binds them. -->

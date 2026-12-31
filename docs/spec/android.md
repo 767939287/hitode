@@ -18,7 +18,7 @@ This spec covers the Android player: its package, its lifecycle and input, and t
 
 ### AND-APP-3 Background
 
-**Rule**: Moving to the background MUST pause execution and stop audio, and returning MUST resume them. Input MUST require both the lifecycle and the audio focus handshakes. Inputs from before a pause MUST be invalidated by generation.
+**Rule**: Backgrounding MUST pause execution and audio unless a game with lock screen playback enabled leaves the foreground with the display off. Lock screen playback MUST retain audio focus, suppress game input and offer a notification stop action. Pausing MUST invalidate earlier inputs by generation.
 **Applies to**: Android
 **Verification**: Test
 
@@ -114,7 +114,7 @@ iOS publishes no housing geometry. An iPhone's is read from its safe-area depth.
 
 ### AND-APP-15 Shared mobile lifecycle
 
-**Rule**: Background and suspended states MUST pause guest execution and audio. Foreground execution MUST require audio focus and no overlay pause. Ending an interruption MUST NOT override background, suspension or overlay pauses.
+**Rule**: Ordinary background and suspended states MUST pause guest execution and audio. Foreground and Android lock screen execution MUST require audio focus and no overlay pause. Ending an interruption MUST NOT override background, suspension or overlay pauses.
 **Verification**: Test
 
 Suspension retains the lifecycle state to restore, including foreground/background changes received while suspended. Android pauses on full or non-duckable transient audio focus loss, keeping guest execution running during `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK`. Its lifecycle and pause path invalidates input generations under AND-APP-3.

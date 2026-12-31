@@ -679,6 +679,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         host_info,
         android::open_issue_in_browser,
+        android::set_lockscreen_playback,
         android::set_launcher_back,
         android::set_subtitle_menu,
         report::share_report,

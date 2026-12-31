@@ -115,6 +115,16 @@
     saveGameSetup(gameId, setup);
   }
   let filterError = $state("");
+  let lockscreenPlayback = $state(false);
+  let lockscreenFailed = $state(false);
+  async function toggleLockscreenPlayback() {
+    lockscreenFailed = false;
+    try {
+      await call("set_lockscreen_playback", { enabled: !lockscreenPlayback }, null);
+    } catch {
+      lockscreenFailed = true;
+    }
+  }
   $effect(() => {
     const filter = gameFilter(gameId);
     if (!gameView) return;
@@ -594,6 +604,10 @@
       void call("set_title_bar", { title }, null).catch(() => {});
     }
     const stopPause = onHostEvent("pause", () => togglePause(false));
+    const stopLockscreen = onHostEvent<[boolean, boolean]>("lockscreen_playback", ([enabled, failed]) => {
+      lockscreenPlayback = enabled;
+      lockscreenFailed = failed;
+    });
     const stopGamepadSys = onHostEvent<string>("gamepad_sys", (action) => {
       if (action === "menu") {
         const opening = view === "closed" && !textBar && !editingKeys && !editingFrame && !forceAsk;
@@ -630,6 +644,7 @@
         void call("set_title_bar", { title: null }, null).catch(() => {});
       }
       stopPause();
+      stopLockscreen();
       stopGamepadSys();
       stopGamepadLost();
       stopKeyboard();
@@ -925,7 +940,18 @@
           {/snippet}
 
           {#snippet shortcuts()}
+            {#if device.platform === "android" && !preview && lockscreenFailed}
+              <p class="disc-error" role="status">{t("未开启锁屏续播，请检查通知权限后重试。")}</p>
+            {/if}
             <div class="action-grid">
+              {#if device.platform === "android" && !preview}
+                <button class="atile" type="button" aria-pressed={lockscreenPlayback}
+                  title={t("继续游戏后，按电源键锁屏可继续播放。仅本次游戏有效。")}
+                  onclick={() => void toggleLockscreenPlayback()}>
+                  <Icon name={lockscreenPlayback ? "lock" : "unlock"} size={15} />
+                  <span>{t("锁屏续播")}</span>
+                </button>
+              {/if}
               {#if guestMenu && !guestMenu.popup}
                 <button class="atile" onclick={() => { view = "closed"; menuOpen = true; }}>
                   <Icon name="menu" size={15} />

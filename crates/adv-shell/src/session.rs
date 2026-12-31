@@ -747,6 +747,14 @@ impl Session {
         }
         self.driver.view.hub().pause(paused);
     }
+    /// A locked Android game can keep executing without receiving input.
+    #[cfg(target_os = "android")]
+    pub fn set_lockscreen_playback(&self) {
+        if let Some(ui) = self.driver.ui.borrow_mut().as_mut() {
+            ui.pause_input(true);
+        }
+        self.driver.view.hub().pause_with_input(false, true);
+    }
     /// The system asked for memory back, or the app went to the background.
     #[cfg(mobile)]
     pub fn trim_memory(&self) {

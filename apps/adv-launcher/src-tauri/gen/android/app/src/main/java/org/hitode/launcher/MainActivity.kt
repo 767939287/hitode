@@ -2,6 +2,7 @@ package org.hitode.launcher
 
 import android.app.GameManager
 import android.app.GameState
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
@@ -9,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.BatteryState
 import android.hardware.display.DisplayManager
@@ -34,6 +36,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
@@ -84,6 +87,63 @@ class MainActivity : TauriActivity() {
     }
     private var gameMode = false
     private var resumed = false
+    private var lockscreenArmed = false
+    private var lockscreenActive = false
+    private val power by lazy { getSystemService(PowerManager::class.java) }
+    private var playbackWake: PowerManager.WakeLock? = null
+    private val playbackPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        // Leave enabling to an explicit tap in the current game after permission is granted.
+        nativeLockscreenPlaybackChanged(false, !granted)
+    }
+    private val playbackStop = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                LockscreenPlaybackService.STOP -> setLockscreenPlayback(false)
+                // Waking the lock screen must not carry playback into another app.
+                Intent.ACTION_SCREEN_ON -> if (lockscreenActive && !resumed) setLockscreenPlayback(false)
+            }
+        }
+    }
+
+    fun setLockscreenPlayback(enabled: Boolean) {
+        if (!enabled) {
+            val active = lockscreenActive
+            lockscreenActive = false
+            lockscreenArmed = false
+            releasePlaybackWake()
+            stopService(Intent(this, LockscreenPlaybackService::class.java))
+            if (active && !resumed) {
+                nativePause(false)
+                abandonAudioFocus()
+            }
+            nativeLockscreenPlaybackChanged(false, false)
+            return
+        }
+        if (!gameMode || !resumed) {
+            nativeLockscreenPlaybackChanged(false, true)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            playbackPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        if (!manager.areNotificationsEnabled() ||
+            manager.getNotificationChannel(LockscreenPlaybackService.CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+            nativeLockscreenPlaybackChanged(false, true)
+            return
+        }
+        lockscreenArmed = runCatching {
+            startForegroundService(Intent(this, LockscreenPlaybackService::class.java))
+        }.isSuccess
+        nativeLockscreenPlaybackChanged(lockscreenArmed, !lockscreenArmed)
+    }
+
+    private fun releasePlaybackWake() {
+        playbackWake?.let { if (it.isHeld) it.release() }
+        playbackWake = null
+    }
     private var previousOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var previousKeepScreenOn = false
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
@@ -163,8 +223,9 @@ class MainActivity : TauriActivity() {
     private var noisyRegistered = false
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && gameMode && resumed) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && gameMode && (resumed || lockscreenActive)) {
                 nativeAudioBecomingNoisy()
+                if (lockscreenActive) setLockscreenPlayback(false)
             }
         }
     }
@@ -192,6 +253,7 @@ class MainActivity : TauriActivity() {
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                             nativeAudioDuck(false)
                             nativeAudioFocus(false)
+                            if (lockscreenActive) setLockscreenPlayback(false)
                         }
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                             // Keep running while attenuating output (AAudio LowLatency can bypass platform ducking).
@@ -207,6 +269,10 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        ContextCompat.registerReceiver(this, playbackStop, IntentFilter(LockscreenPlaybackService.STOP),
+            ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(this, playbackStop, IntentFilter(Intent.ACTION_SCREEN_ON),
+            ContextCompat.RECEIVER_EXPORTED)
         applyGameBars()
         applyPreferredRefreshRate()
         displayManager?.registerDisplayListener(displayListener, mainHandler)
@@ -266,6 +332,7 @@ class MainActivity : TauriActivity() {
             registerNoisyReceiver()
             if (resumed) requestAudioFocus()
         } else {
+            if (lockscreenArmed) setLockscreenPlayback(false)
             container?.setCursor(false, 0f, 0f, false)
             unregisterNoisyReceiver()
             abandonAudioFocus()
@@ -378,6 +445,8 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        lockscreenActive = false
+        releasePlaybackWake()
         applyPreferredRefreshRate()
         if (gameMode) requestAudioFocus()
         updateGameState()
@@ -387,13 +456,30 @@ class MainActivity : TauriActivity() {
         syncLanNsdRegistration()
     }
 
+    override fun onUserLeaveHint() {
+        if (lockscreenArmed && power.isInteractive) setLockscreenPlayback(false)
+        super.onUserLeaveHint()
+    }
+
     override fun onPause() {
+        // Ordinary backgrounding must not arm playback on a later screen-off.
+        lockscreenActive = gameMode && lockscreenArmed && LockscreenPlaybackService.running &&
+            !power.isInteractive && nativeMayContinueOnLock()
+        if (lockscreenActive) {
+            lockscreenActive = runCatching {
+                playbackWake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:lockscreen-playback")
+                playbackWake?.acquire()
+            }.isSuccess
+        }
         resumed = false
         updateGameState()
         stopLanNsdRegistration()
         stopGamepadTick()
-        nativePause()
-        if (gameMode) abandonAudioFocus()
+        nativePause(lockscreenActive)
+        if (gameMode && !lockscreenActive) {
+            if (lockscreenArmed) setLockscreenPlayback(false)
+            abandonAudioFocus()
+        }
         super.onPause()
     }
 
@@ -419,6 +505,8 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
+        if (lockscreenArmed) setLockscreenPlayback(false)
+        unregisterReceiver(playbackStop)
         desiredLanNsd = null
         stopLanNsdRegistration()
         val pendingScans = synchronized(nsdLock) {
@@ -1247,7 +1335,9 @@ class MainActivity : TauriActivity() {
     external fun nativeFocusLost()
     external fun nativeSpenAction(action: Int)
     external fun nativeSubtitleMenu(action: String)
-    external fun nativePause()
+    external fun nativePause(lockedPlayback: Boolean)
+    external fun nativeMayContinueOnLock(): Boolean
+    external fun nativeLockscreenPlaybackChanged(enabled: Boolean, failed: Boolean)
     external fun nativeBack(edge: Int)
     external fun nativeResume()
     external fun nativeDestroy()

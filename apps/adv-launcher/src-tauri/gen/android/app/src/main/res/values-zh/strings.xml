@@ -1,4 +1,7 @@
 <resources>
+    <string name="lockscreen_playback">锁屏续播</string>
+    <string name="lockscreen_playback_notification">已为当前游戏开启。</string>
+    <string name="stop_lockscreen_playback">停止锁屏续播</string>
     <string name="spen_air_click">单击快捷键</string>
     <string name="spen_air_double_click">双击快捷键</string>
     <string name="spen_air_swipe_up">上挥快捷键</string>

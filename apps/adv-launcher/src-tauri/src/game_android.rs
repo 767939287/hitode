@@ -79,7 +79,7 @@ impl Host {
         }
     }
 
-    /// AND-APP-3: the game runs only while resumed, with audio focus and no overlay pause.
+    /// AND-APP-3: execution needs audio focus and no overlay pause, including lockscreen playback.
     /// Hidden scripts have not entered game mode or requested audio focus yet.
     fn apply_pause(&self) {
         if let Some(session) = &self.session {
@@ -88,7 +88,11 @@ impl Host {
             } else {
                 self.lifecycle.paused()
             };
-            session.set_paused(paused);
+            if !self.lifecycle.foreground() && !paused {
+                session.set_lockscreen_playback();
+            } else {
+                session.set_paused(paused);
+            }
             if let Some(playtime) = &self.playtime {
                 playtime.set_paused(paused);
             }
@@ -218,12 +222,22 @@ pub(crate) fn focus_lost() {
     with_view(GameView::focus_lost);
 }
 
-pub(crate) fn lifecycle(resumed: bool) {
+pub(crate) fn may_continue_on_lock() -> bool {
+    HOST.with_borrow(|host| {
+        host.session.is_some() && !host.script_hidden && !host.lifecycle.paused()
+    })
+}
+
+pub(crate) fn lifecycle(resumed: bool, locked_playback: bool) {
     HOST.with_borrow_mut(|host| {
         if !resumed {
             host.checkpoint_saves();
         }
-        host.lifecycle.set_resumed(resumed);
+        if locked_playback && host.session.is_some() && !host.script_hidden {
+            host.lifecycle.set_locked_playback();
+        } else {
+            host.lifecycle.set_resumed(resumed);
+        }
         if let Some(session) = &host.session {
             session.set_active(resumed);
         }

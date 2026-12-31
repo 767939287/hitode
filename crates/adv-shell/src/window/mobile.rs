@@ -850,7 +850,10 @@ impl GameView {
         });
     }
     pub(crate) fn pause(&self, paused: bool) {
-        self.paused.set(paused);
+        self.pause_with_input(paused, paused);
+    }
+    pub(crate) fn pause_with_input(&self, paused: bool, input_paused: bool) {
+        self.paused.set(input_paused);
         let cancelled = self.gestures.borrow_mut().set_mode(self.mode.get());
         for gesture in cancelled {
             if let Gesture::Radial(input) = gesture {

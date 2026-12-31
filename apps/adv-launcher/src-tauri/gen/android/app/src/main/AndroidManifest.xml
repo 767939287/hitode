@@ -7,6 +7,10 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- Rumble on game controllers (InputDevice vibrators). -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- AnkiDroid's own permission, asked for when the player turns on Anki cards. -->
     <uses-permission android:name="com.ichi2.anki.permission.READ_WRITE_DATABASE" />
 
@@ -55,6 +59,9 @@
         </activity>
 
         <!-- Drive C: and managed game folders in the system Files app. -->
+        <service android:name=".LockscreenPlaybackService" android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
         <provider
           android:name=".DriveProvider"
           android:authorities="${applicationId}.drive"

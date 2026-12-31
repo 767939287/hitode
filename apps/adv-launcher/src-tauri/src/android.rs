@@ -308,6 +308,31 @@ pub fn set_launcher_back(app: AppHandle, enabled: bool) -> Result<(), String> {
     set_activity_flag(&app, "setLauncherBack", enabled).map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+pub fn set_lockscreen_playback(app: AppHandle, enabled: bool) -> Result<(), String> {
+    set_activity_flag(&app, "setLockscreenPlayback", enabled).map_err(|error| error.to_string())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeLockscreenPlaybackChanged(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    enabled: jboolean,
+    failed: jboolean,
+) {
+    if let Some(app) = APP.get() {
+        let _ = app.emit("lockscreen_playback", (enabled != 0, failed != 0));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeMayContinueOnLock(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+) -> jboolean {
+    crate::game::may_continue_on_lock().into()
+}
+
 fn set_activity_flag(app: &AppHandle, method: &'static str, enabled: bool) -> tauri::Result<()> {
     app.get_webview_window("main")
         .ok_or(tauri::Error::WebviewNotFound)?
@@ -915,8 +940,9 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeFocusLost(
 pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativePause(
     _env: JNIEnv<'_>,
     _activity: JObject<'_>,
+    locked_playback: jboolean,
 ) {
-    forward_pause();
+    forward_pause(locked_playback != 0);
 }
 
 #[unsafe(no_mangle)]
@@ -1006,15 +1032,15 @@ fn forward_surface_changed(window: NonNull<ANativeWindow>, width: u32, height: u
     crate::game::surface(Some(window), width, height);
 }
 
-fn forward_pause() {
-    crate::game::lifecycle(false);
+fn forward_pause(locked_playback: bool) {
+    crate::game::lifecycle(false, locked_playback);
     if let Some(app) = APP.get() {
         crate::sync_lan::on_background(app);
     }
 }
 
 fn forward_resume() {
-    crate::game::lifecycle(true);
+    crate::game::lifecycle(true, false);
     if let Some(app) = APP.get() {
         crate::sync_lan::on_foreground(app);
     }

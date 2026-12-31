@@ -2,6 +2,7 @@
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum State {
     Foreground,
+    LockedPlayback,
     #[default]
     Background,
     Suspended,
@@ -23,7 +24,9 @@ impl Lifecycle {
         self.state == State::Foreground
     }
     pub fn paused(&self) -> bool {
-        !self.foreground() || !self.audio_focus || self.overlay_pause
+        !matches!(self.state, State::Foreground | State::LockedPlayback)
+            || !self.audio_focus
+            || self.overlay_pause
     }
     /// Scripts running behind the run page have not entered game mode or
     /// requested audio focus yet, so only background/suspension and overlay
@@ -37,6 +40,12 @@ impl Lifecycle {
         } else {
             State::Background
         };
+        self.set_visible_state(state);
+    }
+    pub fn set_locked_playback(&mut self) {
+        self.set_visible_state(State::LockedPlayback);
+    }
+    fn set_visible_state(&mut self, state: State) {
         if self.state == State::Suspended {
             self.resume_state = state;
         } else {
@@ -66,6 +75,24 @@ impl Lifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lockscreen_playback_does_not_override_pause_focus_or_suspend() {
+        let mut life = Lifecycle::default();
+        life.set_locked_playback();
+        assert!(life.paused());
+        life.set_audio_focus(true);
+        assert!(!life.paused());
+        assert!(!life.foreground());
+        assert!(life.paused_without_audio_focus());
+        life.set_overlay_pause(true);
+        assert!(life.paused());
+        life.set_overlay_pause(false);
+        life.suspend();
+        assert!(life.paused());
+        life.set_resumed(false);
+        life.resume();
+        assert!(life.paused());
+    }
     // spec: AND-APP-3, AND-APP-15
     #[test]
     fn every_gate_matches_android_pause_and_audio_policy() {
