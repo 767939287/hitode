@@ -171,7 +171,7 @@
     `left: ${a.x}px; top: ${a.y}px; width: ${a.width}px; height: ${a.height}px`;
 </script>
 
-<div class="editor" role="dialog" aria-modal="true" aria-label={t("调整画面比例")} {@attach modal}>
+<div class="editor" role="dialog" aria-modal="true" aria-label={t("调整显示画框")} {@attach modal}>
   <!-- Preview where default touch margins will sit around the edited frame. -->
   {#if arrangement.kind === "side"}
     <div class="margin-hint" style={boxStyle(arrangement.left)} aria-hidden="true"></div>
@@ -211,7 +211,7 @@
   <!-- Compact floating toolbar clear of cutouts and gesture edges. -->
   <div class="bar" class:dragging={drag !== null} style="top: {safe.y + 8}px; left: {safe.x + 8}px; right: {Math.max(8, layout.width - safe.x - safe.width + 8)}px">
     <span class="readout mono">{formatAspect(currentAspect)} · {formatZoom(currentZoom)}</span>
-    <div class="presets">
+    <div class="presets" role="group" aria-label={t("画框比例预设")} title={t("预设只调整显示画框，不改变游戏分辨率。")}>
       {#if naturalAspect !== null}
         <button type="button" class="pill" class:on={selectedPreset === "natural"} aria-pressed={selectedPreset === "natural"}
           onclick={() => applyPreset("natural", naturalAspect, 1000)}>{t("原比例")}</button>

@@ -178,8 +178,8 @@
             {#if device.touch && form.value("scale") === "custom"}
               <div class="custom-frame">
                 <div class="cf-row">
-                  <span class="cf-label">{t("目标比例")}</span>
-                  <div class="cf-presets">
+                  <span class="cf-label">{t("画框比例")}</span>
+                  <div class="cf-presets" role="group" aria-label={t("画框比例预设")}>
                     {#each ASPECT_PRESETS as p (p.label)}
                       <button
                         type="button"
@@ -198,9 +198,10 @@
                   max={CUSTOM_ASPECT_MAX}
                   step={10}
                   value={form.value("customAspect")}
-                  aria-label={t("目标比例")}
+                  aria-label={t("画框比例")}
                   oninput={(e) => form.pick("customAspect", Number(e.currentTarget.value))}
                 />
+                <small class="cf-label">{t("预设只调整显示画框，不改变游戏分辨率。")}</small>
                 <div class="cf-row">
                   <span class="cf-label">{t("画面大小")}</span>
                   <span class="val mono">{formatZoom(form.value("customZoom"))}</span>

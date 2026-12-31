@@ -952,9 +952,9 @@
                 <span>{t("截图")}</span>
               </button>
               {#if phone}
-                <button class="atile" aria-label={t("调整画面比例")} onclick={openFrameEditor}>
+                <button class="atile" aria-label={t("调整显示画框")} onclick={openFrameEditor}>
                   <Icon name="frame" size={15} />
-                  <span>{t(floating ? "比例" : "调整画面比例")}</span>
+                  <span>{t(floating ? "画框" : "调整显示画框")}</span>
                 </button>
                 <button class="atile" aria-label={t("自定义键位")} onclick={openKeyEditor}>
                   <Icon name="grid" size={15} />
