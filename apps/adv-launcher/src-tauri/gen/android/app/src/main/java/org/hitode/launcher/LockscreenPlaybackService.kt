@@ -13,6 +13,8 @@ import android.os.IBinder
 class LockscreenPlaybackService : Service() {
     companion object {
         const val STOP = "org.hitode.launcher.STOP_LOCKSCREEN_PLAYBACK"
+        const val READY = "org.hitode.launcher.LOCKSCREEN_PLAYBACK_READY"
+        const val FAILED = "org.hitode.launcher.LOCKSCREEN_PLAYBACK_FAILED"
         const val CHANNEL = "lockscreen_playback"
         private const val NOTIFICATION = 7301
         var running = false
@@ -27,26 +29,29 @@ class LockscreenPlaybackService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel(
-            CHANNEL, getString(R.string.lockscreen_playback), NotificationManager.IMPORTANCE_LOW,
-        ))
-        val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction(STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(getString(R.string.lockscreen_playback))
-            .setContentText(getString(R.string.lockscreen_playback_notification))
-            .setOnlyAlertOnce(true)
-            .setOngoing(true)
-            .setDeleteIntent(stop)
-            .addAction(Notification.Action.Builder(null, getString(R.string.stop_lockscreen_playback), stop).build())
-            .build()
         try {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(NotificationChannel(
+                CHANNEL, getString(R.string.lockscreen_playback), NotificationManager.IMPORTANCE_LOW,
+            ))
+            val stop = PendingIntent.getService(this, 0, Intent(this, javaClass).setAction(STOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val notification = Notification.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentTitle(getString(R.string.lockscreen_playback))
+                .setContentText(getString(R.string.lockscreen_playback_notification))
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+                .setDeleteIntent(stop)
+                .addAction(Notification.Action.Builder(null, getString(R.string.stop_lockscreen_playback), stop).build())
+                .build()
             startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            check((foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) != 0)
             running = true
-        } catch (_: RuntimeException) {
-            sendBroadcast(Intent(STOP).setPackage(packageName))
+            sendBroadcast(Intent(READY).setPackage(packageName))
+        } catch (error: RuntimeException) {
+            android.util.Log.w("Hitode", "Cannot promote lock screen playback service", error)
+            sendBroadcast(Intent(FAILED).setPackage(packageName))
             stopSelf()
         }
         return START_NOT_STICKY

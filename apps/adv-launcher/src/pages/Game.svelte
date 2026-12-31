@@ -13,6 +13,7 @@
   import { clampVolume } from "../lib/game-audio";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import Icon from "../components/Icon.svelte";
+  import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import { call, onHostEvent, preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { libraryInspectDisc } from "../lib/host";
@@ -117,12 +118,52 @@
   let filterError = $state("");
   let lockscreenPlayback = $state(false);
   let lockscreenFailed = $state(false);
-  async function toggleLockscreenPlayback() {
-    lockscreenFailed = false;
+  let lockscreenPending = $state(false);
+  let lockscreenBusy = $state(false);
+  let lockscreenRevision = 0;
+  let lockscreenQuerying = false;
+  function applyLockscreenStatus(status: number) {
+    lockscreenPlayback = status === 4;
+    lockscreenPending = status === 1 || status === 2;
+    lockscreenFailed = status === 3;
+  }
+  async function refreshLockscreenPlayback() {
+    if (lockscreenQuerying) return;
+    lockscreenQuerying = true;
+    const revision = lockscreenRevision;
     try {
-      await call("set_lockscreen_playback", { enabled: !lockscreenPlayback }, null);
+      const status = await call("get_lockscreen_playback", {}, 0);
+      if (revision === lockscreenRevision) applyLockscreenStatus(status);
     } catch {
-      lockscreenFailed = true;
+      if (revision === lockscreenRevision) {
+        lockscreenPending = false;
+        lockscreenFailed = true;
+      }
+    } finally {
+      lockscreenQuerying = false;
+    }
+  }
+  $effect(() => {
+    if (!lockscreenPending || lockscreenBusy) return;
+    const timer = setInterval(() => void refreshLockscreenPlayback(), 800);
+    return () => clearInterval(timer);
+  });
+  async function toggleLockscreenPlayback() {
+    if (lockscreenBusy) return;
+    const enabled = !lockscreenPlayback && !lockscreenPending;
+    const revision = ++lockscreenRevision;
+    lockscreenFailed = false;
+    lockscreenBusy = true;
+    try {
+      const status = await call("set_lockscreen_playback", { enabled }, 3);
+      if (revision === lockscreenRevision) applyLockscreenStatus(status);
+    } catch {
+      if (revision === lockscreenRevision) {
+        lockscreenFailed = true;
+        lockscreenPending = false;
+      }
+    } finally {
+      lockscreenBusy = false;
     }
   }
   $effect(() => {
@@ -605,9 +646,18 @@
     }
     const stopPause = onHostEvent("pause", () => togglePause(false));
     const stopLockscreen = onHostEvent<[boolean, boolean]>("lockscreen_playback", ([enabled, failed]) => {
+      ++lockscreenRevision;
       lockscreenPlayback = enabled;
       lockscreenFailed = failed;
+      lockscreenPending = false;
     });
+    const syncLockscreenOnReturn = () => {
+      if (!document.hidden && !lockscreenBusy && device.platform === "android" && !preview) {
+        void refreshLockscreenPlayback();
+      }
+    };
+    document.addEventListener("visibilitychange", syncLockscreenOnReturn);
+    syncLockscreenOnReturn();
     const stopGamepadSys = onHostEvent<string>("gamepad_sys", (action) => {
       if (action === "menu") {
         const opening = view === "closed" && !textBar && !editingKeys && !editingFrame && !forceAsk;
@@ -645,6 +695,8 @@
       }
       stopPause();
       stopLockscreen();
+      document.removeEventListener("visibilitychange", syncLockscreenOnReturn);
+      ++lockscreenRevision;
       stopGamepadSys();
       stopGamepadLost();
       stopKeyboard();
@@ -940,18 +992,21 @@
           {/snippet}
 
           {#snippet shortcuts()}
+            {#if device.platform === "android" && !preview}
+              <div class="lockscreen-row">
+                <span>{t("锁屏续播")}</span>
+                <SettingsSwitch touch checked={lockscreenPlayback} label={t("锁屏续播")} onchange={() => void toggleLockscreenPlayback()} />
+              </div>
+              {#if lockscreenPending || lockscreenBusy}
+                <p class="lockscreen-hint" role="status">{t("正在确认续播状态…")}</p>
+              {/if}
+            {/if}
             {#if device.platform === "android" && !preview && lockscreenFailed}
-              <p class="disc-error" role="status">{t("未开启锁屏续播，请检查通知权限后重试。")}</p>
+              <p class="disc-error" role="status">{t("锁屏续播未开启。请确认已允许通知，再重试。")}</p>
+            {:else if lockscreenPlayback}
+              <p class="lockscreen-hint" role="status">{t("继续游戏后，按电源键锁屏可继续播放。仅本次游戏有效。")}</p>
             {/if}
             <div class="action-grid">
-              {#if device.platform === "android" && !preview}
-                <button class="atile" type="button" aria-pressed={lockscreenPlayback}
-                  title={t("继续游戏后，按电源键锁屏可继续播放。仅本次游戏有效。")}
-                  onclick={() => void toggleLockscreenPlayback()}>
-                  <Icon name={lockscreenPlayback ? "lock" : "unlock"} size={15} />
-                  <span>{t("锁屏续播")}</span>
-                </button>
-              {/if}
               {#if guestMenu && !guestMenu.popup}
                 <button class="atile" onclick={() => { view = "closed"; menuOpen = true; }}>
                   <Icon name="menu" size={15} />
@@ -2412,6 +2467,18 @@
   .atile :global(svg) {
     flex: 0 0 auto;
     opacity: 0.85;
+  }
+  .lockscreen-hint {
+    color: var(--fg2);
+    font-size: 12px;
+    margin: 8px 16px 0;
+  }
+  .lockscreen-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 16px;
   }
   .foot-bar {
     display: flex;

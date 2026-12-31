@@ -89,55 +89,142 @@ class MainActivity : TauriActivity() {
     private var resumed = false
     private var lockscreenArmed = false
     private var lockscreenActive = false
+    private var playbackPermissionPending = false
+    private var playbackPermissionRequestedForGame = false
+    private var enablePlaybackOnResume = false
+    private var waitingForScreenOff = false
     private val power by lazy { getSystemService(PowerManager::class.java) }
     private var playbackWake: PowerManager.WakeLock? = null
     private val playbackPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        // Leave enabling to an explicit tap in the current game after permission is granted.
-        nativeLockscreenPlaybackChanged(false, !granted)
+        playbackPermissionPending = false
+        if (!playbackPermissionRequestedForGame) return@registerForActivityResult
+        playbackPermissionRequestedForGame = false
+        if (!granted || !gameMode) {
+            nativeLockscreenPlaybackChanged(false, true)
+        } else {
+            enablePlaybackOnResume = true
+            mainHandler.post { finishPlaybackPermission() }
+        }
+    }
+
+    private fun finishPlaybackPermission() {
+        if (!resumed || !enablePlaybackOnResume) return
+        enablePlaybackOnResume = false
+        if (requestLockscreenPlayback(true) == 3) nativeLockscreenPlaybackChanged(false, true)
     }
     private val playbackStop = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                LockscreenPlaybackService.STOP -> setLockscreenPlayback(false)
+                LockscreenPlaybackService.STOP -> stopLockscreenPlayback()
+                LockscreenPlaybackService.READY -> if (lockscreenArmed && LockscreenPlaybackService.running) {
+                    mainHandler.removeCallbacks(playbackStartTimeout)
+                    nativeLockscreenPlaybackChanged(true, false)
+                }
+                LockscreenPlaybackService.FAILED -> if (lockscreenArmed) stopLockscreenPlayback(failed = true)
+                Intent.ACTION_SCREEN_OFF -> if (waitingForScreenOff && !resumed && !power.isInteractive) {
+                    cancelScreenOffWait()
+                    if (beginLockedPlayback()) nativePause(true) else {
+                        abandonAudioFocus()
+                        stopLockscreenPlayback()
+                    }
+                }
                 // Waking the lock screen must not carry playback into another app.
-                Intent.ACTION_SCREEN_ON -> if (lockscreenActive && !resumed) setLockscreenPlayback(false)
+                Intent.ACTION_SCREEN_ON -> if (lockscreenActive && !resumed) stopLockscreenPlayback()
             }
         }
     }
 
-    fun setLockscreenPlayback(enabled: Boolean) {
+    private fun stopLockscreenPlayback(failed: Boolean = false) {
+        val active = lockscreenActive || waitingForScreenOff
+        cancelScreenOffWait()
+        mainHandler.removeCallbacks(playbackStartTimeout)
+        playbackPermissionRequestedForGame = false
+        enablePlaybackOnResume = false
+        lockscreenActive = false
+        lockscreenArmed = false
+        releasePlaybackWake()
+        stopService(Intent(this, LockscreenPlaybackService::class.java))
+        if (active && !resumed) {
+            nativePause(false)
+            abandonAudioFocus()
+        }
+        nativeLockscreenPlaybackChanged(false, failed)
+    }
+
+    // 0: off, 1: starting, 2: asking permission, 3: unavailable, 4: on.
+    fun lockscreenPlaybackStatus(): Int = when {
+        playbackPermissionRequestedForGame || enablePlaybackOnResume -> 2
+        lockscreenArmed && LockscreenPlaybackService.running -> 4
+        lockscreenArmed -> 1
+        else -> 0
+    }
+
+    fun requestLockscreenPlayback(enabled: Boolean): Int {
         if (!enabled) {
-            val active = lockscreenActive
-            lockscreenActive = false
-            lockscreenArmed = false
-            releasePlaybackWake()
-            stopService(Intent(this, LockscreenPlaybackService::class.java))
-            if (active && !resumed) {
-                nativePause(false)
-                abandonAudioFocus()
-            }
-            nativeLockscreenPlaybackChanged(false, false)
-            return
+            stopLockscreenPlayback()
+            return 0
         }
-        if (!gameMode || !resumed) {
-            nativeLockscreenPlaybackChanged(false, true)
-            return
-        }
+        if (!gameMode || !resumed) return 3
+        if (lockscreenArmed) return lockscreenPlaybackStatus()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            playbackPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-            return
+            if (playbackPermissionPending && !playbackPermissionRequestedForGame) return 3
+            if (!playbackPermissionPending) {
+                playbackPermissionPending = true
+                playbackPermissionRequestedForGame = true
+                try {
+                    playbackPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                } catch (error: RuntimeException) {
+                    playbackPermissionPending = false
+                    playbackPermissionRequestedForGame = false
+                    Log.w("Hitode", "Cannot request playback notification permission", error)
+                    return 3
+                }
+            }
+            return 2
         }
         val manager = getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled() ||
             manager.getNotificationChannel(LockscreenPlaybackService.CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
-            nativeLockscreenPlaybackChanged(false, true)
-            return
+            return 3
         }
         lockscreenArmed = runCatching {
-            startForegroundService(Intent(this, LockscreenPlaybackService::class.java))
+            // The Activity is visible: a normal start lets cancellation stop a
+            // queued service without leaving a foreground-promotion obligation.
+            checkNotNull(startService(Intent(this, LockscreenPlaybackService::class.java)))
+        }.onFailure { Log.w("Hitode", "Cannot start lock screen playback", it) }.isSuccess
+        if (lockscreenArmed) {
+            mainHandler.removeCallbacks(playbackStartTimeout)
+            mainHandler.postDelayed(playbackStartTimeout, 3500)
+        }
+        return if (lockscreenArmed) 1 else 3
+    }
+
+    private val playbackStartTimeout = Runnable {
+        if (lockscreenArmed) {
+            if (LockscreenPlaybackService.running) nativeLockscreenPlaybackChanged(true, false)
+            else stopLockscreenPlayback(failed = true)
+        }
+    }
+
+    private val screenOffTimeout = Runnable {
+        if (waitingForScreenOff) {
+            cancelScreenOffWait()
+            abandonAudioFocus()
+            stopLockscreenPlayback()
+        }
+    }
+
+    private fun cancelScreenOffWait() {
+        waitingForScreenOff = false
+        mainHandler.removeCallbacks(screenOffTimeout)
+    }
+
+    private fun beginLockedPlayback(): Boolean {
+        lockscreenActive = lockscreenArmed && LockscreenPlaybackService.running && runCatching {
+            playbackWake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:lockscreen-playback").apply { acquire() }
         }.isSuccess
-        nativeLockscreenPlaybackChanged(lockscreenArmed, !lockscreenArmed)
+        return lockscreenActive
     }
 
     private fun releasePlaybackWake() {
@@ -223,9 +310,10 @@ class MainActivity : TauriActivity() {
     private var noisyRegistered = false
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && gameMode && (resumed || lockscreenActive)) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && gameMode &&
+                (resumed || lockscreenActive || waitingForScreenOff)) {
                 nativeAudioBecomingNoisy()
-                if (lockscreenActive) setLockscreenPlayback(false)
+                if (lockscreenActive || waitingForScreenOff) stopLockscreenPlayback()
             }
         }
     }
@@ -253,7 +341,7 @@ class MainActivity : TauriActivity() {
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                             nativeAudioDuck(false)
                             nativeAudioFocus(false)
-                            if (lockscreenActive) setLockscreenPlayback(false)
+                            if (lockscreenActive || waitingForScreenOff) stopLockscreenPlayback()
                         }
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                             // Keep running while attenuating output (AAudio LowLatency can bypass platform ducking).
@@ -269,9 +357,16 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        ContextCompat.registerReceiver(this, playbackStop, IntentFilter(LockscreenPlaybackService.STOP),
+        ContextCompat.registerReceiver(this, playbackStop, IntentFilter().apply {
+            addAction(LockscreenPlaybackService.STOP)
+            addAction(LockscreenPlaybackService.READY)
+            addAction(LockscreenPlaybackService.FAILED)
+        },
             ContextCompat.RECEIVER_NOT_EXPORTED)
-        ContextCompat.registerReceiver(this, playbackStop, IntentFilter(Intent.ACTION_SCREEN_ON),
+        ContextCompat.registerReceiver(this, playbackStop, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        },
             ContextCompat.RECEIVER_EXPORTED)
         applyGameBars()
         applyPreferredRefreshRate()
@@ -332,7 +427,7 @@ class MainActivity : TauriActivity() {
             registerNoisyReceiver()
             if (resumed) requestAudioFocus()
         } else {
-            if (lockscreenArmed) setLockscreenPlayback(false)
+            if (lockscreenArmed || playbackPermissionRequestedForGame || enablePlaybackOnResume) stopLockscreenPlayback()
             container?.setCursor(false, 0f, 0f, false)
             unregisterNoisyReceiver()
             abandonAudioFocus()
@@ -445,6 +540,7 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        cancelScreenOffWait()
         lockscreenActive = false
         releasePlaybackWake()
         applyPreferredRefreshRate()
@@ -452,35 +548,38 @@ class MainActivity : TauriActivity() {
         updateGameState()
         runCatching { nativeSystemDeviceName(readSystemDeviceName()) }
         nativeResume()
+        finishPlaybackPermission()
         scanGamepads()
         syncLanNsdRegistration()
     }
 
     override fun onUserLeaveHint() {
-        if (lockscreenArmed && power.isInteractive) setLockscreenPlayback(false)
+        if (lockscreenArmed && !playbackPermissionPending) stopLockscreenPlayback()
         super.onUserLeaveHint()
     }
 
     override fun onPause() {
-        // Ordinary backgrounding must not arm playback on a later screen-off.
-        lockscreenActive = gameMode && lockscreenArmed && LockscreenPlaybackService.running &&
-            !power.isInteractive && nativeMayContinueOnLock()
-        if (lockscreenActive) {
-            lockscreenActive = runCatching {
-                playbackWake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:lockscreen-playback")
-                playbackWake?.acquire()
-            }.isSuccess
-        }
+        val eligible = gameMode && lockscreenArmed && LockscreenPlaybackService.running && nativeMayContinueOnLock()
+        val interactive = power.isInteractive
+        // Some devices deliver onPause just before the display becomes non-interactive.
+        if (eligible && !interactive) beginLockedPlayback()
+        waitingForScreenOff = eligible && !lockscreenActive && interactive
+        if (waitingForScreenOff) mainHandler.postDelayed(screenOffTimeout, 500)
         resumed = false
         updateGameState()
         stopLanNsdRegistration()
         stopGamepadTick()
         nativePause(lockscreenActive)
-        if (gameMode && !lockscreenActive) {
-            if (lockscreenArmed) setLockscreenPlayback(false)
+        if (gameMode && !lockscreenActive && !waitingForScreenOff) {
+            if (lockscreenArmed) stopLockscreenPlayback()
             abandonAudioFocus()
         }
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (waitingForScreenOff && power.isInteractive) stopLockscreenPlayback()
+        super.onStop()
     }
 
     /** Backgrounded UI or critical memory pressure: release free display buffers. */
@@ -505,7 +604,7 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
-        if (lockscreenArmed) setLockscreenPlayback(false)
+        if (lockscreenArmed || playbackPermissionRequestedForGame || enablePlaybackOnResume) stopLockscreenPlayback()
         unregisterReceiver(playbackStop)
         desiredLanNsd = null
         stopLanNsdRegistration()

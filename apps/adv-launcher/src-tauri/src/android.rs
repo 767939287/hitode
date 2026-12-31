@@ -309,8 +309,46 @@ pub fn set_launcher_back(app: AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_lockscreen_playback(app: AppHandle, enabled: bool) -> Result<(), String> {
-    set_activity_flag(&app, "setLockscreenPlayback", enabled).map_err(|error| error.to_string())
+pub async fn set_lockscreen_playback(app: AppHandle, enabled: bool) -> Result<i32, String> {
+    call_lockscreen_playback(app, Some(enabled)).await
+}
+
+#[tauri::command]
+pub async fn get_lockscreen_playback(app: AppHandle) -> Result<i32, String> {
+    call_lockscreen_playback(app, None).await
+}
+
+async fn call_lockscreen_playback(app: AppHandle, enabled: Option<bool>) -> Result<i32, String> {
+    let (reply, result) = sync_channel(1);
+    app.get_webview_window("main")
+        .ok_or("no main window")?
+        .with_webview(move |webview| {
+            webview.jni_handle().exec(move |env, activity, _| {
+                let status = match enabled {
+                    Some(enabled) => env.call_method(
+                        activity,
+                        "requestLockscreenPlayback",
+                        "(Z)I",
+                        &[JValue::Bool(enabled.into())],
+                    ),
+                    None => env.call_method(activity, "lockscreenPlaybackStatus", "()I", &[]),
+                }
+                .and_then(|value| value.i())
+                .map_err(|error| {
+                    clear_jni_exception(env, "requestLockscreenPlayback");
+                    error.to_string()
+                });
+                let _ = reply.send(status);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        result
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[unsafe(no_mangle)]

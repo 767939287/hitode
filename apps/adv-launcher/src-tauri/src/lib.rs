@@ -680,6 +680,7 @@ pub fn run() {
         host_info,
         android::open_issue_in_browser,
         android::set_lockscreen_playback,
+        android::get_lockscreen_playback,
         android::set_launcher_back,
         android::set_subtitle_menu,
         report::share_report,
