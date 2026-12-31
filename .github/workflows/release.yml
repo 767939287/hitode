@@ -22,6 +22,10 @@ on:
           - macos
           - ios
           - android
+      migration_version_code:
+        description: 'Migration only: version code higher than both installed APKs'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -45,7 +49,7 @@ env:
 jobs:
   build-macos:
     name: build (macos)
-    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'macos' }}
+    if: ${{ inputs.migration_version_code == '' && ((inputs.platform || 'all') == 'all' || inputs.platform == 'macos') }}
     runs-on: macos-26
     timeout-minutes: 150
     env:
@@ -54,7 +58,7 @@ jobs:
       - &checkout-tag
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.migration_version_code != '' && github.sha || env.TAG }}
           persist-credentials: false
       - &check-version
         name: Check the tag against the workspace version
@@ -149,7 +153,7 @@ jobs:
 
   build-ios:
     name: build (ios)
-    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'ios' }}
+    if: ${{ inputs.migration_version_code == '' && ((inputs.platform || 'all') == 'all' || inputs.platform == 'ios') }}
     runs-on: macos-26
     timeout-minutes: 150
     env:
@@ -218,9 +222,12 @@ jobs:
 
   build-android:
     name: build (android)
-    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'android' }}
+    if: ${{ inputs.migration_version_code != '' || (inputs.platform || 'all') == 'all' || inputs.platform == 'android' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      matrix:
+        role: ${{ fromJSON(inputs.migration_version_code != '' && '["export","import"]' || '["regular"]') }}
     env:
       RUST_TARGET: aarch64-linux-android
     steps:
@@ -248,7 +255,15 @@ jobs:
       - *install-launcher
       - *fetch-wine
       - name: Build the Android APK
+        env:
+          MIGRATION_ROLE: ${{ matrix.role }}
+          MIGRATION_VERSION_CODE: ${{ inputs.migration_version_code }}
         run: |
+          if [[ "$MIGRATION_ROLE" != regular ]]; then
+            [[ "$MIGRATION_VERSION_CODE" =~ ^[1-9][0-9]{0,8}$ ]]
+            export HITODE_MIGRATION_ROLE="$MIGRATION_ROLE" VITE_HITODE_MIGRATION_ROLE="$MIGRATION_ROLE"
+            export HITODE_MIGRATION_VERSION_CODE="$MIGRATION_VERSION_CODE"
+          fi
           split="$GITHUB_WORKSPACE/tools/android/split_symbols.py"
           if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f "$split" ]]; then
             export CARGO_PROFILE_RELEASE_STRIP=none
@@ -283,41 +298,50 @@ jobs:
           python3 tools/privacy/scan.py --artifacts "$out"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: android-ffmpeg
+          name: android-ffmpeg${{ matrix.role != 'regular' && format('-{0}', matrix.role) || '' }}
           path: ${{ runner.temp }}/android-ffmpeg/
           if-no-files-found: error
       - *scan-packages
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: android
+          name: android${{ matrix.role != 'regular' && format('-{0}', matrix.role) || '' }}
           path: ${{ runner.temp }}/dist/
           if-no-files-found: error
           retention-days: 14
 
   sign-android:
     needs: build-android
+    strategy:
+      matrix:
+        role: ${{ fromJSON(inputs.migration_version_code != '' && '["export","import"]' || '["regular"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.migration_version_code != '' && github.sha || env.TAG }}
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: android
+          name: android${{ matrix.role != 'regular' && format('-{0}', matrix.role) || '' }}
           path: ${{ runner.temp }}/android
       - name: Sign the APK
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MIGRATION_ROLE: ${{ matrix.role }}
+          MIGRATION_VERSION_CODE: ${{ inputs.migration_version_code }}
         run: |
           version="${TAG#v}"
           tools="$ANDROID_HOME/build-tools/36.0.0"
           test -x "$tools/apksigner" || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" > /dev/null
           apk="$RUNNER_TEMP/android/Hitode-$version-android-arm64-unsigned.apk"
-          if [[ "$TAG" == v*-android.tablet-3x2.* ]]; then
+          if [[ "$MIGRATION_ROLE" != regular ]]; then
+            package=org.hitode.launcher.tablet
+            if [[ "$MIGRATION_ROLE" == export ]]; then package=org.hitode.launcher; fi
+            "$tools/aapt" dump badging "$apk" | grep -F "package: name='$package' versionCode='$MIGRATION_VERSION_CODE'"
+          elif [[ "$TAG" == v*-android.tablet-3x2.* ]]; then
             "$tools/aapt" dump badging "$apk" | grep -F "package: name='org.hitode.launcher.tablet'"
           fi
           keystore="$RUNNER_TEMP/release.p12"
@@ -330,7 +354,7 @@ jobs:
           python3 tools/android/check-apk.py "$RUNNER_TEMP/dist/Hitode-$version-android-arm64.apk"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: android-signed
+          name: android-signed${{ matrix.role != 'regular' && format('-{0}', matrix.role) || '' }}
           path: ${{ runner.temp }}/dist/
           if-no-files-found: error
           retention-days: 14
@@ -374,7 +398,7 @@ jobs:
 
   draft:
     needs: [sign-android, build-ios, sign-macos]
-    if: ${{ (inputs.platform || 'all') == 'all' }}
+    if: ${{ inputs.migration_version_code == '' && (inputs.platform || 'all') == 'all' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

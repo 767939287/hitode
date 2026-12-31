@@ -20,7 +20,8 @@ android {
     namespace = "org.hitode.launcher"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
-        applicationId = "org.hitode.launcher.tablet"
+        applicationId = if (System.getenv("HITODE_MIGRATION_ROLE") == "export") "org.hitode.launcher" else "org.hitode.launcher.tablet"
+        val migrationVersion = System.getenv("HITODE_MIGRATION_VERSION_CODE")?.toInt()
         // A suffix installs a test build beside the signed release (tools/macos/package_launcher.py).
         System.getenv("HITODE_ANDROID_ID_SUFFIX")?.let { applicationIdSuffix = ".$it" }
         minSdk = 29
@@ -28,7 +29,7 @@ android {
         ndk {
             abiFilters += "arm64-v8a"
         }
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
+        versionCode = migrationVersion ?: tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
     }
     buildTypes {

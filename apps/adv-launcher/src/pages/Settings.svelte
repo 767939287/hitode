@@ -9,6 +9,7 @@
   import GamepadSettingRow from "../components/GamepadSettingRow.svelte";
   import RadialSettingRow from "../components/RadialSettingRow.svelte";
   import GameStorageSetting from "../components/GameStorageSetting.svelte";
+  import TabletMigration from "../components/TabletMigration.svelte";
   import ScreenshotStorageSetting from "../components/ScreenshotStorageSetting.svelte";
   import SaveStorageSetting from "../components/SaveStorageSetting.svelte";
   import SaveSyncSetting from "../components/SaveSyncSetting.svelte";
@@ -217,6 +218,9 @@
       <StorageUsage />
       <AndroidStorageSetting />
       <GameStorageSetting />
+      {#if device.platform === "android" && import.meta.env.VITE_HITODE_MIGRATION_ROLE}
+        <TabletMigration />
+      {/if}
       <ScreenshotStorageSetting />
       <WineEnvironmentSetting />
       <ClearCacheSetting />

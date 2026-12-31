@@ -38,6 +38,8 @@ mod library;
 #[cfg(desktop)]
 mod menu;
 mod metadata;
+#[cfg(target_os = "android")]
+mod migration_android;
 #[cfg(mobile)]
 mod mobile_view;
 #[cfg(not(windows))]
@@ -70,6 +72,8 @@ mod subtitle_menu;
 mod sync_cloud;
 #[cfg(not(windows))]
 mod sync_lan;
+#[cfg(target_os = "android")]
+mod tablet_migration;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod translation;
 mod update;
@@ -188,6 +192,10 @@ pub fn run() {
         #[cfg(target_os = "android")]
         android::setup(app.handle().clone());
         let data_dir = app.path().app_data_dir()?;
+        #[cfg(target_os = "android")]
+        if migration_android::migration_role() == "import" {
+            migration_android::apply_ready(&data_dir)?;
+        }
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         drive::apply_pending_reset(app.handle());
         #[cfg(not(windows))]
@@ -679,6 +687,13 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         host_info,
         android::open_issue_in_browser,
+        migration_android::migration_role,
+        migration_android::migration_export_size,
+        migration_android::migration_export,
+        migration_android::migration_import,
+        migration_android::migration_preferences,
+        migration_android::migration_ack_preferences,
+        migration_android::migration_exit,
         android::set_launcher_back,
         android::set_subtitle_menu,
         report::share_report,

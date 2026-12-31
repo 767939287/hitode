@@ -129,6 +129,16 @@ Check APK alignment and assets with `python3 tools/android/check-apk.py APK`.
 See [Android tests](../tools/android/README.md) and
 [device sessions](investigation.md#development-sessions).
 
+The one-time tablet migration branch can build separate signed export and import
+APKs with the Android Release workflow. Supply a migration version code above
+both installed apps. Before installing, run `tools/android/check_migration_apks.py`
+with the actual installed-version APKs as references and the two signed artifacts
+as candidates. A signer mismatch is a stop condition, not a reason to uninstall.
+Future tablet builds must use a version code at least as high as the importer.
+In both apps the migration entry is under Settings → Storage. Import into an
+unused tablet profile, then reopen it and verify the library and saves before
+removing anything. Regrant access to external directories separately.
+
 ## iOS launcher
 
 Install Xcode and the `aarch64-apple-ios` Rust target. Set

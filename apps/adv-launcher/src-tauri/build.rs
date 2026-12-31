@@ -29,6 +29,10 @@ fn main() {
     // also link macOS-only frameworks on iOS. Android's cdylib links the same
     // static archives, so the APK carries no FFmpeg shared libraries.
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    println!("cargo:rerun-if-env-changed=HITODE_MIGRATION_ROLE");
+    let role = std::env::var("HITODE_MIGRATION_ROLE").unwrap_or_default();
+    assert!(matches!(role.as_str(), "" | "export" | "import"));
+    println!("cargo:rustc-env=HITODE_MIGRATION_ROLE={role}");
     if os == "android" && std::env::var("PROFILE").as_deref() == Ok("release") {
         // The launcher supports API 29. Request Android's original RELR tags
         // and keep ordinary debug builds and other workspace crates unchanged.
