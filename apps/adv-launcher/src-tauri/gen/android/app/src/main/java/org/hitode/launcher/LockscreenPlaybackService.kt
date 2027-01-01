@@ -19,12 +19,15 @@ class LockscreenPlaybackService : Service() {
         private const val NOTIFICATION = 7301
         var running = false
             private set
+        // Game-scoped, not Activity-scoped: Android can recreate the UI while the game survives.
+        var armedForGame = false
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) {
+            armedForGame = false
             sendBroadcast(Intent(STOP).setPackage(packageName))
             stopSelf()
             return START_NOT_STICKY
@@ -58,6 +61,7 @@ class LockscreenPlaybackService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        armedForGame = false
         sendBroadcast(Intent(STOP).setPackage(packageName))
         stopSelf()
     }

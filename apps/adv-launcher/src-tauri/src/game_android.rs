@@ -222,6 +222,10 @@ pub(crate) fn focus_lost() {
     with_view(GameView::focus_lost);
 }
 
+pub(crate) fn has_running_game() -> bool {
+    HOST.with_borrow(|host| host.session.is_some())
+}
+
 pub(crate) fn may_continue_on_lock() -> bool {
     HOST.with_borrow(|host| {
         host.session.is_some() && !host.script_hidden && !host.lifecycle.paused()

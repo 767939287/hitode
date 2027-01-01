@@ -87,7 +87,11 @@ class MainActivity : TauriActivity() {
     }
     private var gameMode = false
     private var resumed = false
-    private var lockscreenArmed = false
+    private var leavingGameUi = false
+    // Armed for the game; active only for the current screen-off interval.
+    private var lockscreenArmed: Boolean
+        get() = LockscreenPlaybackService.armedForGame
+        set(value) { LockscreenPlaybackService.armedForGame = value }
     private var lockscreenActive = false
     private var playbackPermissionPending = false
     private var playbackPermissionRequestedForGame = false
@@ -122,32 +126,38 @@ class MainActivity : TauriActivity() {
                 }
                 LockscreenPlaybackService.FAILED -> if (lockscreenArmed) stopLockscreenPlayback(failed = true)
                 Intent.ACTION_SCREEN_OFF -> if (waitingForScreenOff && !resumed && !power.isInteractive) {
-                    cancelScreenOffWait()
-                    if (beginLockedPlayback()) nativePause(true) else {
-                        abandonAudioFocus()
-                        stopLockscreenPlayback()
+                    if (beginLockedPlayback()) {
+                        cancelScreenOffWait()
+                        nativePause(true)
+                    } else {
+                        endLockedPlayback()
                     }
                 }
                 // Waking the lock screen must not carry playback into another app.
-                Intent.ACTION_SCREEN_ON -> if (lockscreenActive && !resumed) stopLockscreenPlayback()
+                Intent.ACTION_SCREEN_ON -> if (lockscreenActive && !resumed) endLockedPlayback()
             }
         }
     }
 
-    private fun stopLockscreenPlayback(failed: Boolean = false) {
-        val active = lockscreenActive || waitingForScreenOff
+    private fun endLockedPlayback() {
+        val wasActive = lockscreenActive
+        val hadPlaybackOrCandidate = lockscreenActive || waitingForScreenOff
         cancelScreenOffWait()
+        lockscreenActive = false
+        releasePlaybackWake()
+        if (hadPlaybackOrCandidate && !resumed) {
+            if (wasActive) nativePause(false)
+            abandonAudioFocus()
+        }
+    }
+
+    private fun stopLockscreenPlayback(failed: Boolean = false) {
+        endLockedPlayback()
         mainHandler.removeCallbacks(playbackStartTimeout)
         playbackPermissionRequestedForGame = false
         enablePlaybackOnResume = false
-        lockscreenActive = false
         lockscreenArmed = false
-        releasePlaybackWake()
         stopService(Intent(this, LockscreenPlaybackService::class.java))
-        if (active && !resumed) {
-            nativePause(false)
-            abandonAudioFocus()
-        }
         nativeLockscreenPlaybackChanged(false, failed)
     }
 
@@ -188,6 +198,10 @@ class MainActivity : TauriActivity() {
             manager.getNotificationChannel(LockscreenPlaybackService.CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
             return 3
         }
+        return if (startLockscreenService()) 1 else 3
+    }
+
+    private fun startLockscreenService(): Boolean {
         lockscreenArmed = runCatching {
             // The Activity is visible: a normal start lets cancellation stop a
             // queued service without leaving a foreground-promotion obligation.
@@ -197,7 +211,7 @@ class MainActivity : TauriActivity() {
             mainHandler.removeCallbacks(playbackStartTimeout)
             mainHandler.postDelayed(playbackStartTimeout, 3500)
         }
-        return if (lockscreenArmed) 1 else 3
+        return lockscreenArmed
     }
 
     private val playbackStartTimeout = Runnable {
@@ -207,13 +221,7 @@ class MainActivity : TauriActivity() {
         }
     }
 
-    private val screenOffTimeout = Runnable {
-        if (waitingForScreenOff) {
-            cancelScreenOffWait()
-            abandonAudioFocus()
-            stopLockscreenPlayback()
-        }
-    }
+    private val screenOffTimeout = Runnable { if (waitingForScreenOff) endLockedPlayback() }
 
     private fun cancelScreenOffWait() {
         waitingForScreenOff = false
@@ -313,7 +321,7 @@ class MainActivity : TauriActivity() {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && gameMode &&
                 (resumed || lockscreenActive || waitingForScreenOff)) {
                 nativeAudioBecomingNoisy()
-                if (lockscreenActive || waitingForScreenOff) stopLockscreenPlayback()
+                if (lockscreenActive || waitingForScreenOff) endLockedPlayback()
             }
         }
     }
@@ -341,7 +349,7 @@ class MainActivity : TauriActivity() {
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                             nativeAudioDuck(false)
                             nativeAudioFocus(false)
-                            if (lockscreenActive || waitingForScreenOff) stopLockscreenPlayback()
+                            if (lockscreenActive || waitingForScreenOff) endLockedPlayback()
                         }
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                             // Keep running while attenuating output (AAudio LowLatency can bypass platform ducking).
@@ -556,11 +564,17 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
-        cancelScreenOffWait()
-        lockscreenActive = false
-        releasePlaybackWake()
+        leavingGameUi = false
+        endLockedPlayback()
+        val restoreGameMode = !gameMode && lockscreenArmed && nativeHasRunningGame()
+        if (!gameMode && lockscreenArmed && !restoreGameMode) stopLockscreenPlayback()
+        if (restoreGameMode) setGameMode(true)
+        if (lockscreenArmed && !LockscreenPlaybackService.running &&
+            !mainHandler.hasCallbacks(playbackStartTimeout) && !startLockscreenService()) {
+            nativeLockscreenPlaybackChanged(false, true)
+        }
         applyPreferredRefreshRate()
-        if (gameMode) requestAudioFocus()
+        if (gameMode && !restoreGameMode) requestAudioFocus()
         updateGameState()
         runCatching { nativeSystemDeviceName(readSystemDeviceName()) }
         nativeResume()
@@ -570,12 +584,13 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onUserLeaveHint() {
-        if (lockscreenArmed && !playbackPermissionPending) stopLockscreenPlayback()
+        leavingGameUi = true
         super.onUserLeaveHint()
     }
 
     override fun onPause() {
-        val eligible = gameMode && lockscreenArmed && LockscreenPlaybackService.running && nativeMayContinueOnLock()
+        val eligible = gameMode && !leavingGameUi && lockscreenArmed &&
+            LockscreenPlaybackService.running && nativeMayContinueOnLock()
         val interactive = power.isInteractive
         // Some devices deliver onPause just before the display becomes non-interactive.
         if (eligible && !interactive) beginLockedPlayback()
@@ -587,14 +602,13 @@ class MainActivity : TauriActivity() {
         stopGamepadTick()
         nativePause(lockscreenActive)
         if (gameMode && !lockscreenActive && !waitingForScreenOff) {
-            if (lockscreenArmed) stopLockscreenPlayback()
             abandonAudioFocus()
         }
         super.onPause()
     }
 
     override fun onStop() {
-        if (waitingForScreenOff && power.isInteractive) stopLockscreenPlayback()
+        if (waitingForScreenOff && power.isInteractive) endLockedPlayback()
         super.onStop()
     }
 
@@ -620,7 +634,12 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onDestroy() {
-        if (lockscreenArmed || playbackPermissionRequestedForGame || enablePlaybackOnResume) stopLockscreenPlayback()
+        if (lockscreenArmed && !isFinishing && nativeHasRunningGame()) {
+            endLockedPlayback()
+            mainHandler.removeCallbacks(playbackStartTimeout)
+        } else if (lockscreenArmed || playbackPermissionRequestedForGame || enablePlaybackOnResume) {
+            stopLockscreenPlayback()
+        }
         unregisterReceiver(playbackStop)
         desiredLanNsd = null
         stopLanNsdRegistration()
@@ -1451,6 +1470,7 @@ class MainActivity : TauriActivity() {
     external fun nativeSpenAction(action: Int)
     external fun nativeSubtitleMenu(action: String)
     external fun nativePause(lockedPlayback: Boolean)
+    external fun nativeHasRunningGame(): Boolean
     external fun nativeMayContinueOnLock(): Boolean
     external fun nativeLockscreenPlaybackChanged(enabled: Boolean, failed: Boolean)
     external fun nativeBack(edge: Int)

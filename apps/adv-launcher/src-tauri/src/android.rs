@@ -364,6 +364,14 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeLockscreenPla
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeHasRunningGame(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+) -> jboolean {
+    crate::game::has_running_game().into()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeMayContinueOnLock(
     _env: JNIEnv<'_>,
     _activity: JObject<'_>,

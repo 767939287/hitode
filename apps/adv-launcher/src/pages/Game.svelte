@@ -13,7 +13,6 @@
   import { clampVolume } from "../lib/game-audio";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import Icon from "../components/Icon.svelte";
-  import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import { call, onHostEvent, preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { libraryInspectDisc } from "../lib/host";
@@ -992,21 +991,20 @@
           {/snippet}
 
           {#snippet shortcuts()}
-            {#if device.platform === "android" && !preview}
-              <div class="lockscreen-row">
-                <span>{t("锁屏续播")}</span>
-                <SettingsSwitch touch checked={lockscreenPlayback} label={t("锁屏续播")} onchange={() => void toggleLockscreenPlayback()} />
-              </div>
-              {#if lockscreenPending || lockscreenBusy}
-                <p class="lockscreen-hint" role="status">{t("正在确认续播状态…")}</p>
-              {/if}
-            {/if}
             {#if device.platform === "android" && !preview && lockscreenFailed}
               <p class="disc-error" role="status">{t("锁屏续播未开启。请确认已允许通知，再重试。")}</p>
             {:else if lockscreenPlayback}
               <p class="lockscreen-hint" role="status">{t("继续游戏后，按电源键锁屏可继续播放。仅本次游戏有效。")}</p>
             {/if}
             <div class="action-grid">
+              {#if device.platform === "android" && !preview}
+                <button class="atile lockscreen-toggle" type="button" aria-pressed={lockscreenPlayback}
+                  title={t("继续游戏后，按电源键锁屏可继续播放。仅本次游戏有效。")}
+                  onclick={() => void toggleLockscreenPlayback()}>
+                  <Icon name={lockscreenPlayback ? "lock" : "unlock"} size={15} />
+                  <span>{t(lockscreenPending || lockscreenBusy ? "正在确认续播状态…" : "锁屏续播")}</span>
+                </button>
+              {/if}
               {#if guestMenu && !guestMenu.popup}
                 <button class="atile" onclick={() => { view = "closed"; menuOpen = true; }}>
                   <Icon name="menu" size={15} />
@@ -2473,13 +2471,6 @@
     font-size: 12px;
     margin: 8px 16px 0;
   }
-  .lockscreen-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 8px 16px;
-  }
   .foot-bar {
     display: flex;
     align-items: center;
@@ -2584,6 +2575,10 @@
   }
   :is(.floatingMenu, .drawer) .atile:hover { background: var(--sel); }
   :is(.floatingMenu, .drawer) .atile:active { background: var(--accent-fill); color: var(--on-accent); }
+  .atile.lockscreen-toggle[aria-pressed="true"] {
+    background: #3767d6;
+    color: #fff;
+  }
   :is(.floatingMenu, .drawer) .atile :global(svg) { width: 18px; height: 18px; }
   .floatingMenu .prow { min-height: 48px; }
   .floatingMenu .foot-resume { flex: 2.4; }

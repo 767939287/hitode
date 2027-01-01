@@ -22,6 +22,8 @@ This spec covers the Android player: its package, its lifecycle and input, and t
 **Applies to**: Android
 **Verification**: Test
 
+> Note: The setting stays enabled for the current game when the display wakes or the app switches between foreground and background.
+
 ### AND-APP-4 Input queue
 
 **Rule**: The input queue MUST be bounded. A Ctrl release MUST take effect at once and supersede a queued press.
