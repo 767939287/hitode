@@ -5,6 +5,7 @@ import type { LibrarySort } from "./arrange";
 import type { Source } from "./metadata";
 import { snapCollageScale } from "./collage";
 import { normalizeGlobalScale, type Scale } from "./scaling";
+import type { PlayabilityFilter } from "./types";
 import { DEFAULT_BADGES, knownBadges, type CoverBadges } from "./cover-badges";
 
 export type Theme = "system" | "light" | "dark";
@@ -93,6 +94,7 @@ export interface Prefs extends DisplayEffects {
   system: GuestSystem;
   subtitleStyle: SubtitleStyle;
   /** Offer Anki cards for looked-up words. */
+  syncSubtitles: boolean;
   ankiCards: boolean;
   ankiDeck: string;
   /** Fetch titles and covers from VNDB. */
@@ -134,6 +136,7 @@ export interface Prefs extends DisplayEffects {
   /** iOS: the one-time missing memory extension dialog has been shown. */
   memoryNoticeSeen: boolean;
   librarySort: LibrarySort;
+  libraryPlayability: PlayabilityFilter;
   /** Pinching the library grid changes the covers per row. */
   pinchZoom: boolean;
   /** Smallest cover width in px of the library grid, in the sidebar and phone layouts. */
@@ -168,6 +171,7 @@ const defaults: Prefs = {
   system: {},
   subtitleStyle: structuredClone(defaultSubtitleStyle),
   // Anki is a separate app that the player has to set up first.
+  syncSubtitles: true,
   ankiCards: false,
   ankiDeck: "Hitode",
   fetchVndb: false,
@@ -194,6 +198,7 @@ const defaults: Prefs = {
   hideMemoryWarning: false,
   memoryNoticeSeen: false,
   librarySort: "recent",
+  libraryPlayability: "all",
   pinchZoom: true,
   cardWide: 144,
   cardPhone: 96,
@@ -224,6 +229,9 @@ function load(): Prefs {
       }
       if (!["720p", "1080p", "1440p", "all"].includes(values.coverUpscaleThreshold)) {
         values.coverUpscaleThreshold = defaults.coverUpscaleThreshold;
+      }
+      if (!["all", "playable", "unplayable"].includes(values.libraryPlayability)) {
+        values.libraryPlayability = defaults.libraryPlayability;
       }
       if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;

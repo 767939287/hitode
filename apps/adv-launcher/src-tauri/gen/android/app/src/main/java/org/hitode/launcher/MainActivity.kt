@@ -368,11 +368,27 @@ class MainActivity : TauriActivity() {
             addAction(Intent.ACTION_SCREEN_OFF)
         },
             ContextCompat.RECEIVER_EXPORTED)
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            acceptPairingLink(intent)
+        }
         applyGameBars()
         applyPreferredRefreshRate()
         displayManager?.registerDisplayListener(displayListener, mainHandler)
         inputManager?.registerInputDeviceListener(gamepadListener, mainHandler)
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        acceptPairingLink(intent)
+    }
+
+    private fun acceptPairingLink(intent: Intent) {
+        if (intent.action != Intent.ACTION_VIEW) return
+        val uri = intent.dataString ?: return
+        if (org.hitode.storage.isPairingUri(uri)) nativePairingLink(uri)
+    }
+
+    private external fun nativePairingLink(uri: String)
 
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
