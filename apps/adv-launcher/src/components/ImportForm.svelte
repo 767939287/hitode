@@ -57,7 +57,7 @@
       <div class="empty" role="status">
         <div class="msg">{t("没找到程序")}</div>
         <div class="hint">{t("这个文件夹里没有能运行的 Windows 程序")}</div>
-        <button class="quiet" style="margin-left: var(--outdent)" onclick={() => void pick.pick()}>{t("重新选择文件夹…")}</button>
+        {#if !pick.queued}<button class="quiet" style="margin-left: var(--outdent)" onclick={() => void pick.pick()}>{t("重新选择文件夹…")}</button>{/if}
       </div>
     {:else}
       <div class="title-field">
@@ -125,7 +125,7 @@
       {pick.phase === "error" ? pick.error : pick.copyStatus || (pick.phase === "picking" ? t("正在选择文件夹…") : t("正在读取文件夹…"))}
     </div>
     {#if pick.phase === "error"}
-      <button class="quiet" style="align-self: center" onclick={() => void pick.pick()}>{t("重新选择文件夹…")}</button>
+      <button class="quiet" style="align-self: center" onclick={() => void pick.pick()}>{t(pick.queued ? "再试一次" : "重新选择文件夹…")}</button>
     {/if}
   {/if}
 </div>

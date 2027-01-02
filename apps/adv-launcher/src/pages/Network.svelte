@@ -20,9 +20,12 @@
     type ServerChild,
   } from "../lib/network.svelte";
   import { setNetworkFolder, storageSize } from "../lib/storage";
+  import { isDraftServerCurrent, networkImport, queueNetworkImport } from "../lib/import-flow.svelte";
+  import { importServerIdentity } from "../lib/import-queue";
 
   type View = "servers" | "form" | "browse";
   const target = nav.visit.receivePeer;
+  const resume = nav.visit.networkImport ? networkImport.browser : null;
   let view = $state<View>("servers");
   let busy = $state(false);
   let problem = $state("");
@@ -32,6 +35,7 @@
   let server = $state<Server | null>(null);
   let path = $state<string[]>([]);
   let children = $state<ServerChild[]>([]);
+  let selected = $state<string[]>([]);
   let adding = $state<NetworkProgress | null>(null);
   let syncSaves = $state(true);
   /** Counts pieces of work; one that was left or overtaken shows nothing more. */
@@ -57,9 +61,19 @@
 
   onMount(() => {
     if (target) return;
-    void run(() => network.load());
+    void run(async (live) => {
+      await network.load();
+      if (!live() || !resume) return;
+      const saved = network.servers.find((item) => item.id === resume.serverId);
+      if (saved && importServerIdentity(saved) === resume.serverIdentity) {
+        server = saved;
+        view = "browse";
+        syncSaves = resume.syncSaves;
+        open(resume.path);
+      }
+    });
     void network.find().then((servers) => (found = servers)).catch(() => {});
-    return () => { if (adding) network.cancel(); };
+    return () => { visit++; if (adding) network.cancel(); };
   });
 
   $effect(() => {
@@ -123,6 +137,7 @@
     const target = server;
     if (!target) return;
     path = next;
+    selected = [];
     children = [];
     void run(async (live) => {
       const listed = await network.browse(target.id, next.join("/"));
@@ -132,11 +147,20 @@
 
   function add() {
     const target = server;
-    if (!target) return;
+    if (!target || !canAdd) return;
+    if (target.kind === "smb") {
+      const serverIdentity = importServerIdentity(target);
+      networkImport.browser = { serverId: target.id, serverIdentity, path: [...path], syncSaves };
+      const folders = selected.length ? selected.map((name) => [...path, name]) : [path];
+      queueNetworkImport(folders.map((parts) => ({ serverId: target.id, serverIdentity, path: parts.join("/"), syncSaves })));
+      selected = [];
+      return;
+    }
     adding = { files: 0, bytes: 0, total: 0 };
-    void run(async () => {
+    void run(async (live) => {
       try {
         const folder = await network.add(target.id, path.join("/"), syncSaves, (step) => { if (adding) adding = step; });
+        if (!live()) { await network.discard(folder); return; }
         setNetworkFolder(folder);
         adding = null;
         nav.replace({ name: "import" });
@@ -144,6 +168,16 @@
         adding = null;
       }
     });
+  }
+
+  function toggleFolder(name: string) {
+    selected = selected.includes(name) ? selected.filter((item) => item !== name) : [...selected, name];
+  }
+
+  function isSaved(parts: string[]): boolean {
+    const target = server;
+    return !!target && networkImport.queue.some((item) => item.serverId === target.id
+      && item.serverIdentity === importServerIdentity(target) && item.path === parts.join("/") && item.status === "saved");
   }
 </script>
 
@@ -246,6 +280,13 @@
       {#each children as child (child.name)}
         <div class="row">
           {#if child.directory}
+            {#if server?.kind === "smb" && path.length}
+              {@const active = selected.includes(child.name)}
+              {@const queued = isSaved([...path, child.name])}
+              <button type="button" class="icon-btn folder-select" aria-label={t("选择文件夹：{0}", child.name)} aria-pressed={active} disabled={queued} onclick={() => toggleFolder(child.name)}>
+                <span class="selection-dot">{#if active}<Icon name="check" size={14} />{/if}</span>
+              </button>
+            {/if}
             <button class="open" onclick={() => open([...path, child.name])}>
               <Icon name="folder" size={18} />
               <span class="names">{child.name}</span>
@@ -269,7 +310,12 @@
           <SettingsSwitch touch={device.touch} label={t("与服务器同步存档")} checked={syncSaves} onchange={(on) => (syncSaves = on)} />
         </div>
       {/if}
-      <button class="primary" disabled={!canAdd} onclick={add}>{t("添加这个文件夹")}</button>
+      <div class="row-acts">
+        <button class="primary" disabled={!canAdd || (!selected.length && server?.kind === "smb" && isSaved(path))} onclick={add}>{selected.length ? t("添加所选文件夹（{0}）", selected.length) : t("添加这个文件夹")}</button>
+        {#if server?.kind === "smb" && networkImport.queue.some((item) => item.status === "pending" && isDraftServerCurrent(item))}
+          <button class="secondary" disabled={busy} onclick={() => queueNetworkImport([])}>{t("继续处理导入队列")}</button>
+        {/if}
+      </div>
     </div>
   {/if}
 </Subpage>
@@ -309,6 +355,23 @@
   .destructive { color: var(--danger); }
   .problem { margin: 0; scroll-margin-bottom: 84px; }
   .open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .open > :global(svg) { flex: none; }
+  .folder-select { flex: none; }
+  .selection-dot {
+    inline-size: 20px;
+    block-size: 20px;
+    box-sizing: border-box;
+    border: 1px solid var(--line);
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+  }
+  .folder-select[aria-pressed="true"] .selection-dot {
+    border-color: var(--accent-fill);
+    background: var(--accent-fill);
+    color: var(--on-accent);
+  }
+  .row-acts { display: flex; flex-wrap: wrap; gap: var(--form-gap); }
   .file { cursor: default; color: var(--fg3); }
   .names { flex: 1; min-width: 0; display: grid; gap: 2px; font-size: 14px; overflow-wrap: anywhere; }
   .sub { font-size: 12.5px; color: var(--fg3); overflow-wrap: anywhere; }

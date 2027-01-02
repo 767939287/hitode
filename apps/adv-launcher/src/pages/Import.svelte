@@ -1,18 +1,28 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import Icon from "../components/Icon.svelte";
   import ImportForm from "../components/ImportForm.svelte";
+  import ImportQueueBar from "../components/ImportQueueBar.svelte";
+  import ImportQueueActions from "../components/ImportQueueActions.svelte";
   import { ImportPick } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
 
   const pick = new ImportPick();
+  $effect(() => { if (pick.queued) return nav.onBack(() => { pick.closeQueue(); return true; }); });
 </script>
 
 <main class="scroll">
   <div class="col theme-panel">
-    <ImportForm {pick} />
+    {#if pick.queued}<ImportQueueBar {pick} />{/if}
+    {#if !pick.queued || pick.draft?.status === "pending"}<ImportForm {pick} />{/if}
     <footer>
-      <button class="secondary" onclick={() => nav.back()}>{t("取消")}</button>
-      <button class="primary" disabled={pick.adding || (!pick.addedId && !pick.canAdd)} onclick={() => void pick.add()}>{pick.addLabel}</button>
+      {#if pick.queued}
+        <button class="icon-btn" type="button" aria-label={t("返回")} title={t("返回")} disabled={pick.adding} onclick={() => pick.closeQueue()}><Icon name="chevron-left" size={16} /></button>
+        <ImportQueueActions {pick} />
+      {:else}
+        <button class="secondary" onclick={() => nav.back()}>{t("取消")}</button>
+        <button class="primary" disabled={pick.adding || (!pick.addedId && !pick.canAdd)} onclick={() => void pick.add()}>{pick.addLabel}</button>
+      {/if}
     </footer>
   </div>
 </main>

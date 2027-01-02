@@ -16,12 +16,13 @@ import {
 import { loadGameSetup, saveGameSetup } from "./fake-settings";
 import { libraryAdd, libraryAddInstall, libraryInspect, libraryInspectDisc, libraryInstalled, libraryPickFolder, libraryScan, libraryUpdate, type Codepage, type ExeCandidate, type FolderInspection, type LibraryGame, type ScanFound } from "./host";
 import { library } from "./library.svelte";
-import type { Candidate } from "./metadata";
+import type { Candidate, Source } from "./metadata";
 import { enrichAllowed, explainMetadata, linkWork } from "./metadata-link.svelte";
 import { nav } from "./nav.svelte";
-import { network } from "./network.svelte";
+import { isCancelled, network, networkError } from "./network.svelte";
 import { win64Prompt } from "./runtime-install.svelte";
 import { copyExternalFolder, storageSize, takeCopyableUri, takeNetworkFolder, type FolderPickOptions } from "./storage";
+import { appendImportFolders, importServerIdentity, markImportSaved, nextPendingImport, saveImportOnce, type ImportDraft, type NetworkImportFolder } from "./import-queue";
 
 // UI state of the three adding flows, shared by the desktop and phone pages.
 // Construct each class during component initialisation: they own effects.
@@ -302,6 +303,36 @@ export interface ExeRow {
   candidate: ExeCandidate;
 }
 
+interface DraftForm {
+  title: string;
+  exe: string | undefined;
+  enc: Enc;
+  work: Candidate | null;
+  cover: CoverDraft | null;
+  query: string | null;
+  source: Source | null;
+}
+
+export const networkImport = $state({
+  queue: [] as ImportDraft<DraftForm>[],
+  index: 0,
+  browser: null as { serverId: string; serverIdentity: string; path: string[]; syncSaves: boolean } | null,
+});
+
+export function isDraftServerCurrent(draft: NetworkImportFolder): boolean {
+  const server = network.servers.find((item) => item.id === draft.serverId);
+  return !!server && importServerIdentity(server) === draft.serverIdentity;
+}
+
+export function queueNetworkImport(folders: NetworkImportFolder[]): void {
+  networkImport.queue = appendImportFolders(networkImport.queue, folders);
+  const index = nextPendingImport(networkImport.queue, networkImport.index - 1, isDraftServerCurrent);
+  if (index >= 0) {
+    networkImport.index = index;
+    nav.replace({ name: "import" }, { networkImport: true });
+  }
+}
+
 export class ImportPick {
   phase = $state<Phase>("picking");
   error = $state("");
@@ -325,6 +356,12 @@ export class ImportPick {
   /** A new network copy that no library entry uses yet. */
   #unused: string | null = null;
   #left = false;
+  #networkPreparing = false;
+  readonly queued = Boolean(nav.visit.networkImport);
+  draft = $state<ImportDraft<DraftForm> | null>(null);
+  preparing = $state(false);
+  query = $state<string | null>(null);
+  searchSource = $state<Source | null>(null);
 
   readonly exes = $derived<ExeRow[]>(
     (this.inspection?.exes ?? []).map((e) => ({
@@ -352,15 +389,132 @@ export class ImportPick {
   readonly noExe = $derived(this.phase === "ready" && this.exes.length === 0);
   readonly encs = $derived(encChoices(this.title || (this.inspection?.title ?? "")));
   readonly canAdd = $derived(this.phase === "ready" && !this.noExe && this.exe >= 0 && this.title.trim() !== "" && !this.adding);
+  readonly canSaveDraft = $derived(this.draft?.status === "pending" && this.phase === "ready"
+    && (this.canAdd || this.chosenInLibrary !== null));
   readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.editingId && !this.addedId && !this.adding);
 
   constructor() {
     $effect(() => () => {
       this.#picker.abort();
       this.#left = true;
+      if (this.#networkPreparing) network.cancel();
+      this.#rememberDraft();
       if (!this.adding) this.#discard();
     });
     void this.pick();
+  }
+
+  #rememberDraft(): void {
+    if (this.draft?.status !== "pending" || this.draft.saving || !this.inspection) return;
+    this.draft.form = {
+      title: this.title, exe: this.exes[this.exe]?.name, enc: this.enc,
+      work: this.work, cover: this.cover, query: this.query, source: this.searchSource,
+    };
+  }
+
+  async selectDraft(index: number, remember = true): Promise<void> {
+    const draft = networkImport.queue[index];
+    if (!draft || this.adding || this.preparing) return;
+    if (remember) this.#rememberDraft();
+    const unused = this.#unused;
+    this.#unused = null;
+    this.preparing = true;
+    this.phase = "reading";
+    this.inspection = null;
+    this.copyStatus = this.error = this.linkError = "";
+    networkImport.index = index;
+    this.draft = draft;
+    this.query = draft.form?.query ?? null;
+    this.searchSource = draft.form?.source ?? null;
+    let ownsPreparation = false;
+    try {
+      if (unused) await network.discard(unused);
+      if (this.#left) return;
+      if (draft.status !== "pending") {
+        this.phase = "ready";
+        return;
+      }
+      if (draft.saving || networkImport.queue.some((item) => item.preparing)) {
+        this.error = t("此项正在处理中，请稍后重试。");
+        this.phase = "error";
+        return;
+      }
+      draft.preparing = ownsPreparation = true;
+      await network.load();
+      if (this.#left) return;
+      if (!isDraftServerCurrent(draft)) throw new Error(t("服务器已更改，请返回并重新选择文件夹。"));
+      this.#networkPreparing = true;
+      const folder = await network.add(draft.serverId, draft.path, draft.syncSaves, (progress) => {
+        if (!this.#left) this.copyStatus = progress.total
+          ? t("正在下载程序文件 {0} / {1}", storageSize(progress.bytes), storageSize(progress.total))
+          : t("正在读取文件列表（{0}）", progress.files);
+      }).finally(() => { this.#networkPreparing = false; });
+      if (this.#left) { await network.discard(folder); return; }
+      this.#unused = folder;
+      const inspection = inTauri ? await libraryInspect(folder) : {
+        ...fakeInspection(), folder: draft.path, title: draft.path.split("/").at(-1) ?? draft.path,
+      };
+      if (this.#left) return;
+      if (!inspection) throw new Error(t("读不到这个文件夹"));
+      this.#show(inspection, null);
+      const form = draft.form;
+      if (form) {
+        this.title = form.title;
+        this.exe = inspection.exes.findIndex((exe) => exe.path === form.exe);
+        this.enc = form.enc;
+        this.work = form.work;
+        this.cover = form.cover;
+      }
+    } catch (error) {
+      if (!this.#left) {
+        this.error = isCancelled(error) ? t("已取消") : error instanceof Error ? error.message : networkError(error);
+        this.phase = "error";
+      }
+    } finally {
+      if (ownsPreparation) draft.preparing = false;
+      this.preparing = false;
+    }
+  }
+
+  skipDraft(): void {
+    if (this.draft?.status !== "pending" || this.draft.saving || this.draft.preparing || this.adding || this.preparing) return;
+    this.#rememberDraft();
+    this.draft.status = "skipped";
+    const next = nextPendingImport(networkImport.queue, networkImport.index, isDraftServerCurrent);
+    void this.selectDraft(next < 0 ? networkImport.index : next, false);
+  }
+
+  closeQueue(): void {
+    if (this.adding) return;
+    this.#rememberDraft();
+    this.#left = true;
+    if (this.#networkPreparing) {
+      this.#networkPreparing = false;
+      network.cancel();
+    }
+    nav.replace({ name: "network" }, { networkImport: true });
+  }
+
+  async saveDraft(continueBrowsing: boolean): Promise<void> {
+    const draft = this.draft;
+    if (!this.canSaveDraft || !draft || draft.saving || this.preparing) return;
+    this.#rememberDraft();
+    const existing = this.chosenInLibrary;
+    await saveImportOnce(draft, async () => {
+      if (!isDraftServerCurrent(draft)) {
+        this.linkError = t("服务器已更改，请返回并重新选择文件夹。");
+        return;
+      }
+      if (existing === null) await this.add(draft);
+      else markImportSaved(draft, existing);
+      if (draft.status === "saved") draft.linkError = this.linkError;
+    });
+    if (this.#left || draft.status !== "saved") return;
+    // A linking error does not roll back the library entry. Show it before moving on.
+    if (this.linkError) return;
+    const next = nextPendingImport(networkImport.queue, networkImport.index, isDraftServerCurrent);
+    if (continueBrowsing || next < 0) this.closeQueue();
+    else await this.selectDraft(next, false);
   }
 
   #discard(): void {
@@ -370,6 +524,7 @@ export class ImportPick {
 
   /** Opens the folder picker; cancelling it the first time leaves the screen. */
   async pick(): Promise<void> {
+    if (this.queued) return this.selectDraft(networkImport.index);
     this.#picker.abort();
     this.#picker = new AbortController();
     const controller = this.#picker;
@@ -489,13 +644,13 @@ export class ImportPick {
   }
 
   /** Start a newly added game where supported, otherwise show its library entry. */
-  async add(): Promise<void> {
-    if (this.addedId && device.canLaunch) {
+  async add(queued?: ImportDraft<DraftForm>): Promise<void> {
+    if (!queued && this.addedId && device.canLaunch) {
       nav.replace({ name: "launch", gameId: this.addedId });
       return;
     }
     const entry = this.addedId ?? this.chosenInLibrary;
-    if (entry !== null) {
+    if (entry !== null && !queued) {
       library.focus = entry;
       nav.home();
       return;
@@ -507,6 +662,7 @@ export class ImportPick {
     this.linkError = "";
     try {
       if (!this.editingId && !(await win64Prompt.ask(exe.candidate.arch === "x64" ? 1 : 0))) return;
+      if (queued && (this.#left || !isDraftServerCurrent(queued))) return;
       const title = this.title.trim();
       const work = this.work;
       const vn = work?.novel ?? null;
@@ -520,11 +676,14 @@ export class ImportPick {
         }
       }
       if (inTauri) {
+        if (queued && (this.#left || !isDraftServerCurrent(queued))) return;
         const codepage = CODEPAGES[this.enc];
         const added = this.editingId
           ? await libraryUpdate(this.editingId, { title, codepage })
           : await libraryAdd(inspection.folder, exe.name, codepage, title, this.linkedGame?.id ?? "");
+        if (!added && queued) throw new Error(t("无法添加到游戏库"));
         if (added) {
+          if (queued) markImportSaved(queued, added.id);
           this.addedId = library.put(added).id;
           this.#created[exe.name] = added.id;
           this.#unused = null;
@@ -534,6 +693,7 @@ export class ImportPick {
           try {
             if (!vn) await linkWork(added.id, work, title);
             const linked = vn && await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
+            if (queued && vn && !linked) throw Error(t("保存失败"));
             if (linked) library.put(linked);
             enrichAllowed(added.id);
           } catch (error) {
@@ -542,6 +702,7 @@ export class ImportPick {
         }
       } else {
         this.addedId = addToLibrary(title, this.enc, inspection.folder, vn, exe.name);
+        if (queued) markImportSaved(queued, this.addedId);
         this.#created[exe.name] = this.addedId;
         const added = library.get(this.addedId);
         if (added && work) {
@@ -556,7 +717,8 @@ export class ImportPick {
       }
     } catch (error) {
       this.error = String(error);
-      this.phase = "error";
+      if (queued) this.linkError = this.error;
+      else this.phase = "error";
     } finally {
       this.adding = false;
       if (this.#left) this.#discard();

@@ -1,7 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Novel, Work } from "./host";
-import { automaticSources, characterCatalog, fromNovel, gameIntro, introKey, introductions, isTitleQuery, pickIntro, plainText, sourceOrder, vndbId, workFacts, workKey } from "./metadata.ts";
+import { automaticSources, characterCatalog, fromNovel, gameIntro, importSearchSources, introKey, introductions, isTitleQuery, pickIntro, plainText, sourceOrder, suggestedWorkQuery, vndbId, workFacts, workKey } from "./metadata.ts";
+
+test("suggested metadata queries strip leading labels without changing the title itself", () => {
+  for (const [title, expected] of [
+    ["[厂商] 游戏名", "游戏名"], ["[厂商]游戏名", "游戏名"],
+    ["[汉化][厂商] 游戏名", "游戏名"], ["【厂商】（版本）(标签)游戏名", "游戏名"],
+    ["游戏名", "游戏名"], ["游戏名 (后篇)", "游戏名 (后篇)"],
+    ["[厂商", "[厂商"], ["[厂商] (标签)", "[厂商] (标签)"],
+  ]) assert.equal(suggestedWorkQuery(title!), expected);
+});
+
+test("import lookup uses the selected priority and never queries an unapproved source", () => {
+  assert.deepEqual(importSearchSources({ sourceOrder: ["nextmoe", "bangumi"], fetchVndb: true, fetchNextmoe: true }), ["nextmoe", "vndb"]);
+  assert.deepEqual(importSearchSources({ fetchBangumi: true }), ["bangumi"]);
+  assert.deepEqual(importSearchSources({}), []);
+});
 
 const novel = (id: string, description: string | null): Novel => ({
   id, title: "Hoshi no Minato", alttitle: "星の港", aliases: [], released: "2011-03-25", description, developers: [], image: null,

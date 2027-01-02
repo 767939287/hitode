@@ -3,9 +3,10 @@
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import { inTauri } from "../lib/bridge";
-  import { OTHER_SOURCES, SOURCES, automaticSources, fromNovel, type Candidate, type Source } from "../lib/metadata";
+  import { DEFAULT_SOURCE_ORDER, SOURCES, fromNovel, importSearchSources, suggestedWorkQuery, type Candidate, type Source } from "../lib/metadata";
   import { WorkSearch } from "../lib/metadata-link.svelte";
   import type { ImportPick } from "../lib/import-flow.svelte";
+  import { canAutoSearchImport } from "../lib/import-queue";
   import { previewNovels } from "../lib/fake-import";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { motionMs } from "../lib/reduced-motion";
@@ -14,12 +15,18 @@
   import ImportOption from "./ImportOption.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   import MetadataGuide from "./MetadataGuide.svelte";
+  import SettingsSeg from "./SettingsSeg.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
 
   const floating = $derived(appearance.cardPanels);
-  let query = $state(untrack(() => inTauri ? pick.title : ""));
-  const lookup = new WorkSearch("vndb");
+  const draft = untrack(() => pick.draft);
+  const suggestion = untrack(() => inTauri ? suggestedWorkQuery(pick.title) : "");
+  let query = $state(untrack(() => pick.query ?? suggestion));
+  const lookup = new WorkSearch(untrack(() => pick.searchSource ?? importSearchSources(prefs)[0] ?? "vndb"));
+  let live = true;
+  let manual = 0;
+  let failedSources = $state<Source[]>([]);
   let asking = $state(false);
   let editingCover = $state(false);
 
@@ -30,7 +37,7 @@
   const FIRST = 5;
   let expanded = $state(false);
   /** After a pick only the choice stays, so the page below is in reach. */
-  let collapsed = $state(false);
+  let collapsed = $state(untrack(() => Boolean(draft && pick.work)));
   const shown = $derived(collapsed ? rows.filter(chosen) : expanded ? rows : rows.slice(0, FIRST));
 
   function pickWork(work: Candidate | null): void {
@@ -43,22 +50,49 @@
     if (inTauri && !next && !query.trim()) return;
     collapsed = false;
     if (!next) expanded = false;
+    pick.searchSource = at;
     await lookup.search(query, next, at);
   }
 
-  /** Sources the player allowed step in when VNDB lists nothing. */
+  function stopAutomatic(): void {
+    manual++;
+    if (draft) draft.searched = true;
+  }
+
+  function searchManually(): void {
+    stopAutomatic();
+    failedSources = [];
+    void search();
+  }
+
+  function chooseSource(source: Source): void {
+    stopAutomatic();
+    if (source === lookup.source) return;
+    lookup.select(source);
+    pick.searchSource = source;
+    expanded = false;
+  }
+
+  /** Try only sources the player allowed, in their preferred order. */
   async function searchAutomatically(): Promise<void> {
+    const sources = importSearchSources(prefs);
+    if (!sources.length || !canAutoSearchImport(suggestion, query, pick.query, !!(manual || draft?.searched))) return;
+    if (draft) draft.searched = true;
     const name = query;
-    await search(false, "vndb");
-    for (const other of automaticSources(prefs)) {
-      if (!lookup.searched || lookup.error || lookup.results.length || query !== name) return;
-      await search(false, other);
+    const request = manual;
+    for (const source of sources) {
+      if (!live || (draft && pick.draft !== draft) || request !== manual || query !== name) return;
+      if (!importSearchSources(prefs).includes(source)) continue;
+      await search(false, source);
+      if (!live || (draft && pick.draft !== draft) || request !== manual) return;
+      if (lookup.error) failedSources = [...failedSources, source];
+      if (lookup.results.length) return;
     }
   }
 
   function answered(): void {
     asking = false;
-    if (prefs.fetchVndb) void searchAutomatically();
+    void searchAutomatically();
   }
 
   onMount(() => {
@@ -67,7 +101,8 @@
       return;
     }
     if (!prefs.sourcesAsked) asking = true;
-    else if (prefs.fetchVndb) void searchAutomatically();
+    else void searchAutomatically();
+    return () => { live = false; lookup.select(lookup.source); };
   });
 
   const year = (vn: Candidate) => vn.released?.slice(0, 4);
@@ -76,8 +111,11 @@
 <fieldset class:floating>
   <legend class="lbl">{t("作品资料")}{#if !inTauri} · {t("本地预览")}{/if}</legend>
   {#if !collapsed || !floating || !pick.work}
-    <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
-      <input type="search" lang="ja" aria-label={lookup.placeholder} placeholder={lookup.placeholder} bind:value={query} maxlength="200" />
+    <SettingsSeg label={t("资料来源")} variant={phone ? "phone-sheet" : "sheet"} value={lookup.source} onpick={chooseSource}
+      options={DEFAULT_SOURCE_ORDER.map((value) => ({ value, label: SOURCES[value].name }))} />
+    <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); searchManually(); }}>
+      <input type="search" lang="ja" aria-label={lookup.placeholder} placeholder={lookup.placeholder} value={query}
+        oninput={(e) => { query = e.currentTarget.value; pick.query = query; stopAutomatic(); }} maxlength="200" />
       <button class="quiet" disabled={lookup.busy || (inTauri && !query.trim())}>{t("搜索")}</button>
     </form>
   {/if}
@@ -120,14 +158,10 @@
   {:else if lookup.more}
     <button class="quiet more" onclick={() => void search(true)}>{t("加载更多")}</button>
   {/if}
-  {#if !collapsed}<div class="gap"><AdultGap {lookup} onswitch={() => void search(false, "vndb")} /></div>{/if}
-  {#if !collapsed && !lookup.busy && (lookup.searched || !inTauri)}
-    <div class="others">
-      {#each (["vndb", ...OTHER_SOURCES] as const).filter((other) => other !== lookup.source) as other (other)}
-        <button class="quiet" disabled={inTauri && !query.trim()} onclick={() => void search(false, other)}>{t("在 {0} 搜索", SOURCES[other].name)}</button>
-      {/each}
-    </div>
+  {#if !collapsed && !lookup.busy && failedSources.length}
+    <div class="note err" role="status">{t("部分资料来源搜索失败：{0}", failedSources.map((source) => SOURCES[source].name).join(" / "))}</div>
   {/if}
+  {#if !collapsed}<div class="gap"><AdultGap {lookup} onswitch={() => { chooseSource("vndb"); searchManually(); }} /></div>{/if}
   {#if pick.linkError}<div class="note err" role="alert">{pick.linkError}</div>{/if}
 </fieldset>
 
@@ -147,6 +181,7 @@
   .floating .thumb img { width: auto; max-width: 78px; }
   .floating .name { white-space: normal; overflow-wrap: anywhere; }
   .floating .text { padding-block: 8px; }
+  fieldset > :global(.seg) { margin-bottom: var(--label-gap); }
   .lbl {
     margin: 0 0 12px;
     padding: 0;
@@ -249,7 +284,6 @@
     color: var(--danger);
   }
   .select-art { color: var(--accent); background: var(--sel); padding: 7px 14px; border-radius: 20px; font-weight: 600; }
-  .others { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 0 8px; }
   .more {
     margin: 6px 0 0 8px;
   }

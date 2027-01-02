@@ -1,6 +1,8 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import ImportForm from "../components/ImportForm.svelte";
+  import ImportQueueBar from "../components/ImportQueueBar.svelte";
+  import ImportQueueActions from "../components/ImportQueueActions.svelte";
   import PhoneImportFooter from "../components/PhoneImportFooter.svelte";
   import PhoneImportHeader from "../components/PhoneImportHeader.svelte";
   import PhoneImportPage from "../components/PhoneImportPage.svelte";
@@ -10,16 +12,23 @@
 
   const pick = new ImportPick();
   const floating = $derived(appearance.cardPanels);
+  function close() { if (pick.queued) pick.closeQueue(); else nav.back(); }
+  $effect(() => { if (pick.queued) return nav.onBack(() => { close(); return true; }); });
 </script>
 
 <PhoneImportPage>
-  <PhoneImportHeader label={t("取消添加")} title={t("添加游戏")} onclose={() => nav.back()} />
+  <PhoneImportHeader label={pick.queued ? t("返回") : t("取消添加")} title={t("添加游戏")} onclose={close} />
   <main class="scroll">
-    <ImportForm {pick} phone />
+    {#if pick.queued}<ImportQueueBar {pick} />{/if}
+    {#if !pick.queued || pick.draft?.status === "pending"}<ImportForm {pick} phone />{/if}
   </main>
   <PhoneImportFooter>
-    {#if floating}<button class="secondary" onclick={() => nav.back()}>{t("取消")}</button>{/if}
-    <button class="primary" disabled={pick.adding || (!pick.addedId && !pick.canAdd)} onclick={() => void pick.add()}>{pick.addLabel}</button>
+    {#if pick.queued}
+      <ImportQueueActions {pick} />
+    {:else}
+      {#if floating}<button class="secondary" onclick={close}>{t("取消")}</button>{/if}
+      <button class="primary" disabled={pick.adding || (!pick.addedId && !pick.canAdd)} onclick={() => void pick.add()}>{pick.addLabel}</button>
+    {/if}
   </PhoneImportFooter>
 </PhoneImportPage>
 

@@ -85,6 +85,17 @@ export const OTHER_SOURCES = ["nextmoe", "bangumi"] as const;
 /** Default priority across the three metadata sources. */
 export const DEFAULT_SOURCE_ORDER: readonly Source[] = ["vndb", "nextmoe", "bangumi"];
 
+/** Only for suggested queries: keep the stored title and manually entered text intact. */
+export function suggestedWorkQuery(title: string): string {
+  const original = title.trim();
+  const clean = original.replace(/^(?:(?:\[[^\[\]\r\n]+\]|【[^【】\r\n]+】|（[^（）\r\n]+）|\([^()\r\n]+\))\s*)+/u, "");
+  return clean || original;
+}
+
+export function importSearchSources(prefs: Partial<Record<(typeof SOURCE_PREF)[Source], boolean>> & { sourceOrder?: readonly Source[] | null }): Source[] {
+  return sourceOrder(prefs.sourceOrder).filter((source) => prefs[SOURCE_PREF[source]] === true);
+}
+
 /** The player's order of the sources; defaults to VNDB, NextMoe, Bangumi. */
 export function sourceOrder(saved: readonly Source[] | null | undefined, _locale = ""): Source[] {
   // Stored settings may be damaged or older than a source.

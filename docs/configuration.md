@@ -194,6 +194,16 @@ VNDB searches by game name. Enabled NextMoe and Bangumi lookups receive
 a work ID or title. Files, paths and play history stay local. Linking
 requires a selection. Unlinking preserves game data and the display name.
 
+Import tries the allowed catalogs in the configured order. Suggested search
+terms omit leading bracketed labels; the library title and manually entered
+queries are unchanged. Select a catalog to search it directly.
+
+In the SMB browser, select folders to queue them in selection order. The
+confirmation page keeps each draft while you move between items. **Add to
+library** saves the current draft and advances; **Add more** saves it and
+returns to the browser. Returning without saving keeps pending drafts until
+the launcher closes.
+
 | Cover setting | Default | Alternatives |
 |---|---|---|
 | Quality | High, original up to 2 MiB and 16 MP, thumbnail on failure | Medium saves JPEG at quality 85 up to 1280 px. Low requests the thumbnail. |

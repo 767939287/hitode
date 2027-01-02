@@ -13,7 +13,7 @@
   import { pop, veil } from "../lib/transitions";
   import { prefs } from "../lib/prefs.svelte";
   import type { LibraryGame } from "../lib/host";
-  import { SOURCES, fromNovel, introductions, plainText, workKey, type Candidate, type Source } from "../lib/metadata";
+  import { SOURCES, fromNovel, introductions, plainText, suggestedWorkQuery, workKey, type Candidate, type Source } from "../lib/metadata";
   import { WorkSearch, enrich, enrichAllowed, explainMetadata, linkWork, refreshPreview, unlink } from "../lib/metadata-link.svelte";
   import AdultGap from "./AdultGap.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
@@ -32,13 +32,13 @@
   const key = $derived(workKey(game));
   const works = $derived(game.works ?? []);
   let note = $state("");
-  let query = $state(untrack(() => game.vndb?.title || game.title));
+  let query = $state(untrack(() => suggestedWorkQuery(game.vndb?.title || game.title)));
   let title = $state(untrack(() => game.title));
   let selected = $state.raw<Candidate | null>(untrack(() => (game.vndb && (!initialSource || initialSource === "vndb") ? fromNovel(game.vndb) : null)));
   const lookup = new WorkSearch(
     untrack(() => (candidates ? "vndb" : initialSource ?? workKey(game)?.source ?? "vndb")),
     candidates ? { results: candidates.results.map(fromNovel), more: candidates.more } : undefined,
-    untrack(() => query),
+    untrack(() => candidates ? game.title : query),
   );
   let saving = $state(false);
   let saveError = $state("");
