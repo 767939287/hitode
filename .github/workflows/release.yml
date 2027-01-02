@@ -326,6 +326,11 @@ jobs:
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           version="${TAG#v}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "${{ inputs.platform || 'all' }}" != all && "$TAG" != v* ]]; then
+            base=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+            test -n "$base"
+            version="$base-ci.${GITHUB_SHA:0:7}"
+          fi
           tools="$ANDROID_HOME/build-tools/36.0.0"
           test -x "$tools/apksigner" || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" > /dev/null
           apk="$RUNNER_TEMP/android/Hitode-$version-android-arm64-unsigned.apk"
